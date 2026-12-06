@@ -4,7 +4,10 @@ import pytest
 
 import mpxa
 from fv_test_utils import (
+    cart_1d,
     make_grid,
+    perturbed_2d,
+    simplex_2d,
     prism_3d,
     rotated_cart_3d,
     sheared_cart_3d,
@@ -155,7 +158,22 @@ def test_computed_face_geometry_agrees_with_porepy(grid_name):
     np.testing.assert_allclose(lengths, g.face_areas(), rtol=1e-13)
 
 
-@pytest.mark.parametrize("grid_name", GEOMETRY_GRIDS)
-def test_computed_cell_volumes_agree_with_porepy(grid_name):
-    g, g_pp = _converted_with_computed_geometry(GEOMETRY_GRIDS[grid_name])
+# Grids in the coordinate plane (or line) for the cell geometry, in addition to 3d.
+CELL_GEOMETRY_GRIDS = {
+    **GEOMETRY_GRIDS,
+    "perturbed_2d": perturbed_2d,
+    "simplex_2d": simplex_2d,
+    "cart_1d": cart_1d,
+}
+
+
+@pytest.mark.parametrize("grid_name", CELL_GEOMETRY_GRIDS)
+def test_computed_cell_geometry_agrees_with_porepy(grid_name):
+    """Volumes and centroids: the centroid of a cell that is not a parallelogram or
+    parallelepiped is not the mean of its face centers."""
+    g, g_pp = _converted_with_computed_geometry(CELL_GEOMETRY_GRIDS[grid_name])
     np.testing.assert_allclose(g.cell_volumes(), g_pp.cell_volumes, rtol=1e-13)
+    centers = np.array(g.cell_centers()).T
+    np.testing.assert_allclose(
+        centers, g_pp.cell_centers[: centers.shape[0]], rtol=1e-13, atol=1e-14
+    )

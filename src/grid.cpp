@@ -319,45 +319,56 @@ void Grid::compute_polygon_face_geometry(const int face, const std::vector<int>&
     }
 }
 
+// Cell volume and centroid by a decomposition into pyramids, one per face, with the mean
+// of the face centers `c` as apex; this is the decomposition PorePy uses
+// (Grid._compute_geometry_2d and _3d). In d dimensions, for a face with center x_f and
+// normal n_f (length = face area):
+//   volume   V_f = |(x_f - c) . n_f| / d    (base area times height, divided by d),
+//   centroid     = c + d / (d + 1) (x_f - c),
+// and the cell volume and centroid are the sum of V_f and the V_f-weighted average of the
+// centroids. For d = 1, 2, 3 the pyramid is an interval, a triangle and a tetrahedron-like
+// pyramid. The apex must be inside the cell, which holds for convex cells with planar
+// faces. Requires the face centers and normals, whose orientation does not matter here.
 void Grid::compute_cell_geometry()
 {
-    // Loop over all cells, compute cell center (average of face centers) and cell volume
-    // (divergence theorem: sum of face-area × distance-to-cell-center / dim).
-    // Requires face centers and face areas to already be computed.
+    const double d = m_dim;
     for (int i{0}; i < m_num_cells; ++i)
     {
-        std::vector<int> loc_faces = faces_of_cell(i);
+        const std::vector<int> loc_faces = faces_of_cell(i);
         const int num_faces = loc_faces.size();
 
-        m_cell_centers[i] = std::vector<double>(m_dim);
-
-        // Cell center as the average of the adjacent face centers.
-        for (int j{0}; j < m_dim; ++j)
+        std::array<double, 3> apex{0, 0, 0};
+        for (const int f : loc_faces)
         {
-            m_cell_centers[i][j] = 0.0;
-            for (int k{0}; k < num_faces; ++k)
+            for (int j{0}; j < m_dim; ++j)
             {
-                m_cell_centers[i][j] += m_face_centers[loc_faces[k]][j];
+                apex[j] += m_face_centers[f][j] / num_faces;
             }
-            m_cell_centers[i][j] /= num_faces;
         }
 
-        // Cell volume via the divergence theorem.
-        m_cell_volumes[i] = 0.0;
-        for (int j{0}; j < num_faces; ++j)
+        double volume = 0.0;
+        std::array<double, 3> moment{0, 0, 0};
+        for (const int f : loc_faces)
         {
-            std::vector<double> face_to_cell(m_dim);
-            for (int k{0}; k < m_dim; ++k)
+            double height_times_area = 0.0;
+            for (int j{0}; j < m_dim; ++j)
             {
-                face_to_cell[k] = m_cell_centers[i][k] - m_face_centers[loc_faces[j]][k];
+                height_times_area += (m_face_centers[f][j] - apex[j]) * m_face_normals[f][j];
             }
-            double dist = 0.0;
-            for (int k{0}; k < m_dim; ++k)
+            const double pyramid_volume = std::abs(height_times_area) / d;
+            volume += pyramid_volume;
+            for (int j{0}; j < m_dim; ++j)
             {
-                dist +=
-                    face_to_cell[k] * m_face_normals[loc_faces[j]][k] / m_face_areas[loc_faces[j]];
+                moment[j] +=
+                    pyramid_volume * (apex[j] + d / (d + 1) * (m_face_centers[f][j] - apex[j]));
             }
-            m_cell_volumes[i] += m_face_areas[loc_faces[j]] * std::abs(dist) / m_dim;
+        }
+
+        m_cell_volumes[i] = volume;
+        m_cell_centers[i].assign(m_dim, 0.0);
+        for (int j{0}; j < m_dim; ++j)
+        {
+            m_cell_centers[i][j] = moment[j] / volume;
         }
     }
 }
