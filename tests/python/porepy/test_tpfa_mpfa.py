@@ -13,6 +13,8 @@ import mpxa
 
 import scipy.sparse as sps
 
+from fv_test_utils import BC_MIXES, MPFA_GRIDS, make_bc, make_grid, make_tensor
+
 
 g_1d_along_y_axis = pp.CartGrid([2])
 g_1d_along_y_axis.nodes[0] = 0
@@ -64,6 +66,22 @@ def full_tensor(g: pp.Grid):
     num_cells = g.num_cells
     e = np.ones(num_cells)
     return pp.SecondOrderTensor(e, 2 * e, 3 * e, 0.1 * e, 0.2 * e, 0.3 * e)
+
+
+_BOUNDARY_ONLY = [
+    "bound_pressure_face",
+    "bound_pressure_cell",
+    "bound_pressure_vector_source",
+]
+
+ATTRIBUTES = [
+    "flux",
+    "bound_flux",
+    "bound_pressure_face",
+    "bound_pressure_cell",
+    "vector_source",
+    "bound_pressure_vector_source",
+]
 
 
 def _compare_matrices(m_0: sps.csr_matrix, m_1: sps.csr_matrix):
@@ -162,6 +180,10 @@ def test_tpfa_mpfa_discretization(
         # faces, so we set the internal face values to zero also in the PorePy
         # implementation.
         internal_face = np.logical_not(grid_pp.tags["domain_boundary_faces"])
+        # The mpxa matrices must be empty there, so that zeroing the PorePy rows below
+        # cannot hide non-zero entries of mpxa.
+        if attribute in _BOUNDARY_ONLY:
+            assert abs(m_cpp.tocsr()[internal_face]).nnz == 0
         if (
             attribute == "bound_pressure_cell"
             or attribute == "bound_pressure_face"
@@ -170,3 +192,73 @@ def test_tpfa_mpfa_discretization(
             m_pp[internal_face, :] = 0.0
 
         _compare_matrices(m_pp, m_cpp)
+
+
+def _discretize(discr, g, tensor, bc, ambient_dimension=3) -> dict:
+    """Discretize with `discr`, a PorePy or an mpxa object, and return the matrices."""
+    data = {
+        pp.PARAMETERS: {
+            discr.keyword: {
+                "second_order_tensor": tensor,
+                "bc": bc,
+                "ambient_dimension": ambient_dimension,
+            }
+        },
+        pp.DISCRETIZATION_MATRICES: {discr.keyword: {}},
+    }
+    discr.discretize(g, data)
+    return data[pp.DISCRETIZATION_MATRICES][discr.keyword]
+
+
+def _new_discr(library: str, discr_type: str):
+    module = pp if library == "porepy" else mpxa
+    return (module.Tpfa if discr_type == "tpfa" else module.Mpfa)("flow")
+
+
+def _assert_close_to_porepy(m_cpp: dict, m_pp: dict, g: pp.Grid, rtol: float = 1e-13):
+    """All matrices agree to rtol times the largest entry of the PorePy matrix.
+
+    The pressure matrices are dimensionless weights (the vector source ones have the
+    size of a mesh width), and entries that are zero in exact arithmetic are of order
+    1e-16 in one implementation and exactly zero in the other. Their scale is therefore
+    at least 1, so the tolerance is absolute for them. The tolerance rtol is 1e-13 for a
+    constant tensor. With a contrast c between cells, the local systems have a condition
+    number of order c, and the round-off differences between mpxa and PorePy grow in
+    proportion (measured: 6e-14 for a contrast of 1e3 on tetrahedra), so rtol is 1e-12
+    there.
+    """
+    internal = np.logical_not(g.tags["domain_boundary_faces"])
+    for attribute in ATTRIBUTES:
+        ref = m_pp[attribute].tocsr()
+        if attribute in _BOUNDARY_ONLY:
+            # mpxa does not reconstruct the pressure on internal faces.
+            ref = sps.diags((~internal).astype(float)) @ ref
+        diff = abs(m_cpp[attribute] - ref)
+        scale = abs(ref).max() if ref.nnz else 1.0
+        if attribute in _BOUNDARY_ONLY:
+            scale = max(scale, 1.0)
+        assert m_cpp[attribute].shape == ref.shape
+        assert diff.max() <= rtol * scale, (
+            f"{attribute}: {diff.max():.2e} vs {scale:.2e}"
+        )
+
+
+@pytest.mark.parametrize("discr_type", ["tpfa", "mpfa"])
+@pytest.mark.parametrize("mix", BC_MIXES)
+@pytest.mark.parametrize(
+    "kind, contrast",
+    [("diagonal", 1.0), ("full", 1.0), ("full", 1e3)],
+    ids=["diagonal", "full", "full-contrast"],
+)
+@pytest.mark.parametrize("grid_name", MPFA_GRIDS)
+def test_agreement_with_porepy_for_boundary_mixes_and_tensors(
+    grid_name, kind, contrast, mix, discr_type
+):
+    """Boundary conditions of one type only, constant and cell-wise varying tensors with
+    contrast, on grids that are perturbed, tilted or not aligned with the axes."""
+    g = make_grid(MPFA_GRIDS[grid_name])
+    tensor = make_tensor(g, kind, contrast)
+    bc = make_bc(g, mix)
+    m_pp = _discretize(_new_discr("porepy", discr_type), g, tensor, bc)
+    m_cpp = _discretize(_new_discr("mpxa", discr_type), g, tensor, bc)
+    _assert_close_to_porepy(m_cpp, m_pp, g, rtol=1e-13 if contrast == 1.0 else 1e-12)
