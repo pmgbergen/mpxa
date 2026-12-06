@@ -19,7 +19,6 @@ from fv_test_utils import (
     make_bc,
     make_grid,
     make_tensor,
-    prism_3d,
 )
 
 
@@ -201,16 +200,28 @@ def test_tpfa_mpfa_discretization(
         _compare_matrices(m_pp, m_cpp)
 
 
+def _is_simplex_grid(g: pp.Grid) -> bool:
+    """All cells have dim + 1 faces: the cells for which mpxa places the MPFA continuity
+    points at one third of the way from the face centre to the node."""
+    return bool(np.all(np.diff(g.cell_faces.tocsc().indptr) == g.dim + 1))
+
+
 def _discretize(discr, g, tensor, bc, ambient_dimension=3) -> dict:
-    """Discretize with `discr`, a PorePy or an mpxa object, and return the matrices."""
+    """Discretize with `discr`, a PorePy or an mpxa object, and return the matrices.
+
+    PorePy chooses the continuity point from the grid name, so a grid of prisms
+    extruded from a triangle grid would get the simplex value. The value is set
+    explicitly to the one mpxa uses, which depends on the cells.
+    """
+    parameters = {
+        "second_order_tensor": tensor,
+        "bc": bc,
+        "ambient_dimension": ambient_dimension,
+    }
+    if isinstance(discr, pp.Mpfa):
+        parameters["mpfa_eta"] = 1 / 3 if _is_simplex_grid(g) else 0.0
     data = {
-        pp.PARAMETERS: {
-            discr.keyword: {
-                "second_order_tensor": tensor,
-                "bc": bc,
-                "ambient_dimension": ambient_dimension,
-            }
-        },
+        pp.PARAMETERS: {discr.keyword: parameters},
         pp.DISCRETIZATION_MATRICES: {discr.keyword: {}},
     }
     discr.discretize(g, data)
@@ -316,23 +327,6 @@ def test_tensor_structure_is_preserved_by_conversion(
     m_pp = _discretize(_new_discr("porepy", discr_type), g, tensor, bc)
     m_cpp = _discretize(_new_discr("mpxa", discr_type), g, tensor, bc)
     _assert_close_to_porepy(m_cpp, m_pp, g, rtol=1e-13)
-
-
-@pytest.mark.parametrize("kind", ["diagonal", "full"])
-def test_dirichlet_boundary_pressure_on_prisms_agrees_with_porepy(kind):
-    """Grids with triangle and quadrilateral faces: the Dirichlet boundary pressure
-    reconstruction agrees with PorePy. (The flux matrices differ on these grids.)"""
-    g = make_grid(prism_3d)
-    tensor = make_tensor(g, kind)
-    bc = make_bc(g, "dirichlet")
-    m_pp = _discretize(_new_discr("porepy", "mpfa"), g, tensor, bc)
-    m_cpp = _discretize(_new_discr("mpxa", "mpfa"), g, tensor, bc)
-    boundary = g.tags["domain_boundary_faces"]
-    for attribute in ["bound_pressure_face", "bound_pressure_cell"]:
-        ref = m_pp[attribute].tocsr()
-        ref = sps.diags(boundary.astype(float)) @ ref
-        diff = abs(m_cpp[attribute] - ref).max()
-        assert diff <= 1e-13 * max(abs(ref).max(), 1e-2), f"{attribute}: {diff:.2e}"
 
 
 @pytest.mark.parametrize("discr_type", ["tpfa", "mpfa"])

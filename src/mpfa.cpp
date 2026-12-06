@@ -879,7 +879,10 @@ void accumulate_neumann_pressure_reconstruction(const NeumannReconstructionConte
                                                inv_num_nodes;
                 if (*bc == BoundaryCondition::Neumann)
                 {
-                    contribution_from_face *= inv_num_nodes;
+                    // The Neumann datum of a face is split equally between its own nodes,
+                    // so the weight is that of the face the datum belongs to, which can
+                    // have a different number of nodes than the face being reconstructed.
+                    contribution_from_face /= ctx.num_nodes_of_face[face_pair.first];
                 }
                 face_contribution[loc_face_ind_inner] += contribution_from_face;
             }
@@ -954,7 +957,8 @@ void accumulate_boundary_data(
                                              bound_vector_source_matrix,
                                              face_pressure_from_cells,
                                              loc_boundary_faces_type,
-                                             glob_indices_iareg_faces};
+                                             glob_indices_iareg_faces,
+                                             num_nodes_of_face};
 
     // For each boundary face, build pressure-reconstruction and vector-source entries.
     for (const auto& loc_face_pair : loc_boundary_face_map)
