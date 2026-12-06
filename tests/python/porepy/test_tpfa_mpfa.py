@@ -218,14 +218,8 @@ def _new_discr(library: str, discr_type: str):
 def _assert_close_to_porepy(m_cpp: dict, m_pp: dict, g: pp.Grid, rtol: float = 1e-13):
     """All matrices agree to rtol times the largest entry of the PorePy matrix.
 
-    The pressure matrices are dimensionless weights (the vector source ones have the
-    size of a mesh width), and entries that are zero in exact arithmetic are of order
-    1e-16 in one implementation and exactly zero in the other. Their scale is therefore
-    at least 1, so the tolerance is absolute for them. The tolerance rtol is 1e-13 for a
-    constant tensor. With a contrast c between cells, the local systems have a condition
-    number of order c, and the round-off differences between mpxa and PorePy grow in
-    proportion (measured: 6e-14 for a contrast of 1e3 on tetrahedra), so rtol is 1e-12
-    there.
+    Entries that are zero in exact arithmetic are of order 1e-16 in one implementation
+    and exactly zero in the other; relative to the largest entry this is negligible.
     """
     internal = np.logical_not(g.tags["domain_boundary_faces"])
     for attribute in ATTRIBUTES:
@@ -236,7 +230,10 @@ def _assert_close_to_porepy(m_cpp: dict, m_pp: dict, g: pp.Grid, rtol: float = 1
         diff = abs(m_cpp[attribute] - ref)
         scale = abs(ref).max() if ref.nnz else 1.0
         if attribute in _BOUNDARY_ONLY:
-            scale = max(scale, 1.0)
+            # With Dirichlet conditions only, the cell and vector source weights are
+            # zero in exact arithmetic and both implementations have round-off entries,
+            # so the reference scale is meaningless. Genuine entries are 1e-2 or larger.
+            scale = max(scale, 1e-2)
         assert m_cpp[attribute].shape == ref.shape
         assert diff.max() <= rtol * scale, (
             f"{attribute}: {diff.max():.2e} vs {scale:.2e}"
@@ -261,7 +258,7 @@ def test_agreement_with_porepy_for_boundary_mixes_and_tensors(
     bc = make_bc(g, mix)
     m_pp = _discretize(_new_discr("porepy", discr_type), g, tensor, bc)
     m_cpp = _discretize(_new_discr("mpxa", discr_type), g, tensor, bc)
-    _assert_close_to_porepy(m_cpp, m_pp, g, rtol=1e-13 if contrast == 1.0 else 1e-12)
+    _assert_close_to_porepy(m_cpp, m_pp, g, rtol=1e-13)
 
 
 @pytest.mark.parametrize("discr_type", ["tpfa", "mpfa"])

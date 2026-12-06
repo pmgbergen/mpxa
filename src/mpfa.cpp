@@ -539,7 +539,19 @@ LocalFluxMatrices compute_local_flux(
 {
     LocalFluxMatrices result;
 
-    result.balance_faces_inv = matrices.balance_faces.inverse();
+    // Rows of the local balance matrix are flux continuity (scaling with the
+    // permeability) or pressure continuity (order one). Inverting the matrix as it
+    // is loses digits in proportion to the permeability contrast. Scale each row
+    // by the inverse of its absolute row sum, invert, and undo the scaling:
+    // B^{-1} = (S B)^{-1} S, where S is diagonal. The result is the same inverse
+    // in exact arithmetic.
+    Eigen::VectorXd row_scaling = matrices.balance_faces.cwiseAbs().rowwise().sum();
+    for (int i = 0; i < row_scaling.size(); ++i)
+    {
+        row_scaling(i) = row_scaling(i) > 0.0 ? 1.0 / row_scaling(i) : 1.0;
+    }
+    const Eigen::MatrixXd scaled_balance_faces = row_scaling.asDiagonal() * matrices.balance_faces;
+    result.balance_faces_inv = scaled_balance_faces.inverse() * row_scaling.asDiagonal();
     result.bound_flux.noalias() = matrices.flux_faces * result.balance_faces_inv;
 
     bool has_dirichlet = false;

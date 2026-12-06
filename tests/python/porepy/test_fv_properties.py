@@ -184,6 +184,16 @@ def test_mpfa_hydrostatic_equilibrium(grid_name, kind, mix):
     _check_hydrostatic(g, "mpfa", make_tensor(g, kind, contrast=1e3), make_bc(g, mix))
 
 
+@pytest.mark.parametrize("grid_name", ["simplex_2d", "simplex_3d", "tilted_top_3d"])
+@pytest.mark.parametrize("contrast", [1e6, 1e9])
+@pytest.mark.parametrize("mix", BC_MIXES)
+def test_mpfa_hydrostatic_equilibrium_with_large_contrast(grid_name, contrast, mix):
+    """The accuracy of the local systems does not degrade with the contrast between
+    cells (the boundary pressure reconstruction is checked to the same tolerance)."""
+    g = make_grid(MPFA_GRIDS[grid_name])
+    _check_hydrostatic(g, "mpfa", make_tensor(g, "full", contrast), make_bc(g, mix))
+
+
 @pytest.mark.parametrize("grid_name", TPFA_GRIDS)
 @pytest.mark.parametrize("mix", BC_MIXES)
 def test_tpfa_reproduces_linear_fields_on_k_orthogonal_grids(grid_name, mix):
