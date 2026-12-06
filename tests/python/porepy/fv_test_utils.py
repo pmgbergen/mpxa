@@ -123,6 +123,7 @@ MPFA_GRIDS = {
     "cart_3d": cart_3d,
     "tilted_top_3d": tilted_top_3d,
     "simplex_3d": simplex_3d,
+    "prism_3d": prism_3d,
     "cart_1d": cart_1d,
     "tilted_1d": tilted_1d,
 }

@@ -122,6 +122,8 @@ struct NeumannReconstructionContext
     const RowMajorXd& face_pressure_from_cells;
     const std::vector<std::optional<BoundaryCondition>>& bc_types;
     const std::vector<int>& glob_indices_iareg_faces;
+    // Number of nodes of each face of the grid, indexed by global face index.
+    const std::vector<int>& num_nodes_of_face;
 };
 
 // ---------------------------------------------------------------------------
