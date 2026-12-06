@@ -32,3 +32,8 @@ testing = [
     "pytest-runner"
 ]
 porepy = ["porepy"]
+
+[tool.pytest.ini_options]
+markers = [
+    "slow: too slow for an unoptimised (Debug) build; skipped there",
+]
