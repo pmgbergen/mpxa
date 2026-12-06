@@ -487,9 +487,11 @@ TEST(FvProperties, TpfaMatrixIsSymmetricPositiveSemiDefinite)
     std::vector<NamedGrid> grids = tpfa_grids();
     grids.push_back({"perturbed2d", perturbed_grid_2d({5, 4}, {2.0, 1.5}, 0.25, 3)});
     for (const auto& [name, grid] : grids)
-        for (Kind kind : {Kind::Isotropic, Kind::Diagonal})
+        for (Kind kind : {Kind::Isotropic, Kind::Diagonal, Kind::Full})
             for (BcMix mix : kMixes)
             {
+                // A full tensor is K-orthogonal only on the Cartesian grids.
+                if (kind == Kind::Full && name.find("cart") == std::string::npos) continue;
                 SCOPED_TRACE(name + " kind " + std::to_string(static_cast<int>(kind)) + " " +
                              mix_name(mix));
                 const auto K = make_tensor(*grid, kind, 100.0);
