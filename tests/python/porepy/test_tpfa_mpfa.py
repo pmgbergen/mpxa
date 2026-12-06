@@ -262,3 +262,40 @@ def test_agreement_with_porepy_for_boundary_mixes_and_tensors(
     m_pp = _discretize(_new_discr("porepy", discr_type), g, tensor, bc)
     m_cpp = _discretize(_new_discr("mpxa", discr_type), g, tensor, bc)
     _assert_close_to_porepy(m_cpp, m_pp, g, rtol=1e-13 if contrast == 1.0 else 1e-12)
+
+
+@pytest.mark.parametrize("discr_type", ["tpfa", "mpfa"])
+@pytest.mark.parametrize("grid_name", ["cart_2d", "perturbed_2d", "simplex_3d"])
+def test_rediscretization_with_new_data(grid_name, discr_type):
+    """Discretizing again with a new tensor and new boundary conditions, with the same
+    discretization object and data dictionary, gives what a fresh discretization gives."""
+    g = make_grid(MPFA_GRIDS[grid_name])
+    discr = _new_discr("mpxa", discr_type)
+    data = {
+        pp.PARAMETERS: {
+            "flow": {
+                "second_order_tensor": make_tensor(g, "full", 1e2),
+                "bc": make_bc(g, "mixed"),
+                "ambient_dimension": 3,
+            }
+        },
+        pp.DISCRETIZATION_MATRICES: {"flow": {}},
+    }
+    discr.discretize(g, data)
+    first = {k: v.copy() for k, v in data[pp.DISCRETIZATION_MATRICES]["flow"].items()}
+
+    tensor = make_tensor(g, "diagonal", 10.0)
+    bc = make_bc(g, "dirichlet")
+    data[pp.PARAMETERS]["flow"]["second_order_tensor"] = tensor
+    data[pp.PARAMETERS]["flow"]["bc"] = bc
+    discr.discretize(g, data)
+    again = data[pp.DISCRETIZATION_MATRICES]["flow"]
+
+    fresh = _discretize(_new_discr("mpxa", discr_type), g, tensor, bc)
+    reference = _discretize(_new_discr("porepy", discr_type), g, tensor, bc)
+    for attribute in ATTRIBUTES:
+        assert abs(again[attribute] - fresh[attribute]).max() == 0.0, attribute
+    # The new data really changed the result.
+    assert abs(again["flux"] - first["flux"]).max() > 1e-3
+    assert abs(again["bound_flux"] - first["bound_flux"]).max() > 1e-3
+    _assert_close_to_porepy(again, reference, g, rtol=1e-12)
