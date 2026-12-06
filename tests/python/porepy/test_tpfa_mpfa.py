@@ -299,3 +299,15 @@ def test_rediscretization_with_new_data(grid_name, discr_type):
     assert abs(again["flux"] - first["flux"]).max() > 1e-3
     assert abs(again["bound_flux"] - first["bound_flux"]).max() > 1e-3
     _assert_close_to_porepy(again, reference, g, rtol=1e-12)
+
+
+@pytest.mark.parametrize("discr_type", ["tpfa", "mpfa"])
+def test_robin_boundary_condition_raises_in_python(discr_type):
+    """Robin conditions are not implemented; this must surface as an exception."""
+    g = make_grid(MPFA_GRIDS["cart_2d"])
+    faces = g.get_boundary_faces()
+    labels = ["dir"] * len(faces)
+    labels[1] = "rob"
+    bc = pp.BoundaryCondition(g, faces, labels)
+    with pytest.raises(RuntimeError, match="Robin"):
+        _discretize(_new_discr("mpxa", discr_type), g, make_tensor(g, "full"), bc)
