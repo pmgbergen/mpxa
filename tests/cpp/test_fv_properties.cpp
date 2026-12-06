@@ -34,6 +34,7 @@
 #include "../../include/discr.h"
 #include "../../include/grid.h"
 #include "../../include/tensor.h"
+#include "hand_built_grids.h"
 
 namespace
 {
@@ -402,6 +403,8 @@ std::vector<NamedGrid> mpfa_grids()
     grids.push_back({"cart2d", cartesian_grid({4, 3}, {2.0, 1.5})});
     grids.push_back({"perturbed2d", perturbed_grid_2d({5, 4}, {2.0, 1.5}, 0.25, 3)});
     grids.push_back({"cart3d", cartesian_grid({3, 2, 3}, {1.0, 0.7, 1.3})});
+    // Triangle and quadrilateral faces in one grid.
+    grids.push_back({"prisms", test_grids::build_two_prisms()});
     return grids;
 }
 
