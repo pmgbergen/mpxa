@@ -3,6 +3,14 @@ import porepy as pp
 import pytest
 
 import mpxa
+from fv_test_utils import (
+    make_grid,
+    prism_3d,
+    rotated_cart_3d,
+    sheared_cart_3d,
+    simplex_3d,
+    tilted_top_3d,
+)
 
 
 @pytest.fixture(scope="module")
@@ -109,3 +117,45 @@ def test_faces_of_cell(grid_func, request):
         assert np.allclose(g.cells_of_face(fi), _cells_of_face(g_pp, fi), atol=1e-6), (
             f"Face {fi} cells do not match."
         )
+
+
+# ----------------------------------------------------------------------------------
+# Geometry computed by mpxa against PorePy, on grids that are not aligned with the axes
+# ----------------------------------------------------------------------------------
+
+GEOMETRY_GRIDS = {
+    "simplex_3d": simplex_3d,
+    "rotated_cart_3d": rotated_cart_3d,
+    "sheared_cart_3d": sheared_cart_3d,
+    "tilted_top_3d": tilted_top_3d,
+    "prism_3d": prism_3d,
+}
+
+
+def _converted_with_computed_geometry(factory):
+    """Convert a PorePy grid, and let mpxa recompute the geometry."""
+    g_pp = make_grid(factory)
+    g = mpxa.convert_grid_to_mpxa(g_pp)
+    g.compute_geometry()
+    return g, g_pp
+
+
+@pytest.mark.parametrize("grid_name", GEOMETRY_GRIDS)
+def test_computed_face_geometry_agrees_with_porepy(grid_name):
+    g, g_pp = _converted_with_computed_geometry(GEOMETRY_GRIDS[grid_name])
+    np.testing.assert_allclose(g.face_areas(), g_pp.face_areas, rtol=1e-13)
+    np.testing.assert_allclose(
+        np.array(g.face_normals()).T, g_pp.face_normals, rtol=1e-13, atol=1e-14
+    )
+    np.testing.assert_allclose(
+        np.array(g.face_centers()).T, g_pp.face_centers, rtol=1e-13, atol=1e-14
+    )
+    # The normal of a planar face has the length of the area.
+    lengths = np.linalg.norm(np.array(g.face_normals()), axis=1)
+    np.testing.assert_allclose(lengths, g.face_areas(), rtol=1e-13)
+
+
+@pytest.mark.parametrize("grid_name", GEOMETRY_GRIDS)
+def test_computed_cell_volumes_agree_with_porepy(grid_name):
+    g, g_pp = _converted_with_computed_geometry(GEOMETRY_GRIDS[grid_name])
+    np.testing.assert_allclose(g.cell_volumes(), g_pp.cell_volumes, rtol=1e-13)

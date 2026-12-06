@@ -8,6 +8,7 @@ coordinate axes. All faces are planar.
 
 import numpy as np
 import porepy as pp
+from porepy.grids import grid_extrusion
 
 
 # ----------------------------------------------------------------------------------
@@ -61,6 +62,36 @@ def tilted_top_3d() -> pp.Grid:
 def tilted_1d() -> pp.Grid:
     g = pp.CartGrid([5], [2.0])
     g.nodes = create_rotation_matrix(0.3, 0.9) @ g.nodes
+    return g
+
+
+def rotated_cart_3d() -> pp.Grid:
+    """Cartesian grid rotated about a general axis."""
+    g = pp.CartGrid([2, 2, 2], [1.0, 1.0, 1.0])
+    axis = np.array([1.0, 2.0, 3.0]) / np.sqrt(14.0)
+    angle = 0.7
+    k = np.array(
+        [[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]]
+    )
+    rot = np.eye(3) + np.sin(angle) * k + (1 - np.cos(angle)) * (k @ k)
+    g.nodes = rot @ g.nodes
+    return g
+
+
+def sheared_cart_3d() -> pp.Grid:
+    """Cartesian grid mapped by an affine map: parallelepipeds."""
+    g = pp.CartGrid([2, 2, 2], [1.0, 1.0, 1.0])
+    shear = np.array([[1.0, 0.3, 0.1], [0.0, 1.2, 0.2], [0.1, 0.0, 0.9]])
+    g.nodes = shear @ g.nodes
+    return g
+
+
+def prism_3d() -> pp.Grid:
+    """Triangular prisms: a triangle grid extruded in two layers. Triangle and
+    quadrilateral faces in the same grid."""
+    g2 = pp.StructuredTriangleGrid([2, 2], [1.0, 1.0])
+    g2.compute_geometry()
+    g, _, _ = grid_extrusion.extrude_grid(g2, np.array([0.0, 0.5, 1.0]))
     return g
 
 

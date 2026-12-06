@@ -3,8 +3,8 @@
 
 #include <algorithm>
 #include <memory>
-#include <vector>
 #include <span>
+#include <vector>
 
 #include "../include/compressed_storage.h"
 
@@ -69,6 +69,7 @@ class Grid
    private:
     // compute_geometry() helpers — called in order; each depends on the previous.
     void compute_face_geometry();
+    void compute_polygon_face_geometry(const int face, const std::vector<int>& loc_nodes);
     void compute_cell_geometry();
     void fix_normal_orientations();
 

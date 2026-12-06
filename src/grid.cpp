@@ -1,5 +1,7 @@
 #include "../include/grid.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <numeric>
 #include <vector>
@@ -170,30 +172,89 @@ void Grid::compute_geometry()
     fix_normal_orientations();
 }
 
+namespace
+{
+using Point = std::array<double, 3>;
+
+Point difference(const Point& a, const Point& b)
+{
+    return {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+}
+
+Point cross_product(const Point& a, const Point& b)
+{
+    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+}
+
+double dot_product(const Point& a, const Point& b)
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+// Sort the points of a planar convex polygon into cyclic order around their mean. The
+// grid stores the nodes of a face by increasing node index, which is not the order along
+// the boundary of the face. The angle of each point is measured around the mean `m`, in a
+// plane spanned by the direction to the first point and the direction to the point that
+// gives the best conditioned normal.
+void sort_cyclically(std::vector<Point>& points, const Point& m)
+{
+    const Point first = difference(points[0], m);
+    Point plane_normal{0, 0, 0};
+    double best = 0.0;
+    for (const auto& p : points)
+    {
+        const Point n = cross_product(first, difference(p, m));
+        const double len = dot_product(n, n);
+        if (len > best)
+        {
+            best = len;
+            plane_normal = n;
+        }
+    }
+    const Point e2 = cross_product(plane_normal, first);
+    std::vector<std::pair<double, int>> angle(points.size());
+    for (size_t i = 0; i < points.size(); ++i)
+    {
+        const Point v = difference(points[i], m);
+        angle[i] = {std::atan2(dot_product(v, e2) / std::sqrt(best), dot_product(v, first)),
+                    static_cast<int>(i)};
+    }
+    std::sort(angle.begin(), angle.end());
+    std::vector<Point> sorted(points.size());
+    for (size_t i = 0; i < points.size(); ++i)
+    {
+        sorted[i] = points[angle[i].second];
+    }
+    points = std::move(sorted);
+}
+}  // namespace
+
 void Grid::compute_face_geometry()
 {
-    // Loop over all faces, get the nodes of the face, compute the face center and area
-    // from the node coordinates. The loop does not work very well with the storage format
-    // for node-face relation (which is a mapping from nodes to faces), but it will have
-    // to do for now.
+    // Loop over all faces, get the nodes of the face, compute the face center, area and
+    // normal from the node coordinates. The loop does not work very well with the storage
+    // format for node-face relation (which is a mapping from nodes to faces), but it will
+    // have to do for now.
     for (int i{0}; i < num_faces(); ++i)
     {
-        std::vector<int> loc_nodes = nodes_of_face(i);
+        const std::vector<int> loc_nodes = nodes_of_face(i);
         const int num_nodes = loc_nodes.size();
 
-        // Compute the face center as the average of the node coordinates.
-        for (int j{0}; j < dim(); ++j)
+        if (m_dim == 1)
         {
-            m_face_centers[i][j] = 0.0;
-            for (int k{0}; k < num_nodes; ++k)
-            {
-                m_face_centers[i][j] += m_nodes[loc_nodes[k]][j];
-            }
-            m_face_centers[i][j] /= num_nodes;
+            // A face is a point: unit area, and the normal is the direction of the line.
+            m_face_centers[i][0] = m_nodes[loc_nodes[0]][0];
+            m_face_areas[i] = 1.0;
+            m_face_normals[i][0] = 1.0;
         }
-
-        if (m_dim == 2)
+        else if (m_dim == 2)
         {
+            // A face is a segment: the center is the midpoint, the normal is the tangent
+            // rotated a quarter turn.
+            for (int j{0}; j < m_dim; ++j)
+            {
+                m_face_centers[i][j] = 0.5 * (m_nodes[loc_nodes[0]][j] + m_nodes[loc_nodes[1]][j]);
+            }
             const double dx = m_nodes[loc_nodes[1]][0] - m_nodes[loc_nodes[0]][0];
             const double dy = m_nodes[loc_nodes[1]][1] - m_nodes[loc_nodes[0]][1];
             m_face_areas[i] = std::sqrt(dx * dx + dy * dy);
@@ -202,62 +263,59 @@ void Grid::compute_face_geometry()
         }
         else  // m_dim == 3
         {
-            if (num_nodes == 3)
-            {
-                // Triangle: compute area and unit normal from the cross product of two edge vectors.
-                std::vector<double> v1(3), v2(3);
-                for (int j{0}; j < m_dim; ++j)
-                {
-                    v1[j] = m_nodes[loc_nodes[1]][j] - m_nodes[loc_nodes[0]][j];
-                    v2[j] = m_nodes[loc_nodes[2]][j] - m_nodes[loc_nodes[0]][j];
-                }
-                std::vector<double> normal(3);
-                normal[0] = v1[1] * v2[2] - v1[2] * v2[1];
-                normal[1] = v1[2] * v2[0] - v1[0] * v2[2];
-                normal[2] = v1[0] * v2[1] - v1[1] * v2[0];
-                m_face_areas[i] = 0.5 * std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] +
-                                                   normal[2] * normal[2]);
-                for (int j{0}; j < m_dim; ++j)
-                {
-                    m_face_normals[i][j] = normal[j] / m_face_areas[i];
-                }
-            }
-            else  // num_nodes == 4
-            {
-                // NOTE: Valid only for axis-aligned quadrilateral faces.
-                // Use bounding-box extents to compute area and normal direction.
-                std::vector<double> min_coords(3), max_coords(3);
-                for (int j{0}; j < m_dim; ++j)
-                {
-                    min_coords[j] = m_nodes[loc_nodes[0]][j];
-                    max_coords[j] = m_nodes[loc_nodes[0]][j];
-                }
-                for (int j{1}; j < num_nodes; ++j)
-                {
-                    for (int k{0}; k < m_dim; ++k)
-                    {
-                        min_coords[k] = std::min(min_coords[k], m_nodes[loc_nodes[j]][k]);
-                        max_coords[k] = std::max(max_coords[k], m_nodes[loc_nodes[j]][k]);
-                    }
-                }
-                for (int j{0}; j < m_dim; ++j)
-                {
-                    m_face_normals[i][j] = 0.0;
-                }
-                for (int j{0}; j < m_dim; ++j)
-                {
-                    if (min_coords[j] == max_coords[j])
-                    {
-                        const int k = (j + 1) % m_dim;
-                        const int l = (j + 2) % m_dim;
-                        m_face_areas[i] =
-                            (max_coords[k] - min_coords[k]) * (max_coords[l] - min_coords[l]);
-                        m_face_normals[i][j] = m_face_areas[i];
-                        break;
-                    }
-                }
-            }
+            compute_polygon_face_geometry(i, loc_nodes);
         }
+    }
+}
+
+// Geometry of a planar convex polygon in 3d. The polygon is split into one triangle per
+// edge, with the mean of the nodes as the third vertex; this is how PorePy computes it
+// (Grid._compute_geometry_3d). For the triangle of the edge (a, b) with the mean m:
+//   normal   = (b - a) x (m - a) / 2   (length = area of the triangle),
+//   centroid = (a + b + m) / 3.
+// The face normal is the sum of the normals, which has length equal to the face area for a
+// planar face, and the face center is the average of the centroids weighted by area.
+// Planarity and convexity are assumed and not checked: for a non-planar polygon the result
+// is not meaningful.
+void Grid::compute_polygon_face_geometry(const int face, const std::vector<int>& loc_nodes)
+{
+    std::vector<Point> points(loc_nodes.size());
+    Point mean{0, 0, 0};
+    for (size_t k{0}; k < loc_nodes.size(); ++k)
+    {
+        for (int j{0}; j < 3; ++j)
+        {
+            points[k][j] = m_nodes[loc_nodes[k]][j];
+            mean[j] += points[k][j] / loc_nodes.size();
+        }
+    }
+    // The orientation of the sum of the sub-triangle normals needs the cyclic order. Any
+    // order gives the same result for a triangle.
+    if (points.size() > 3)
+    {
+        sort_cyclically(points, mean);
+    }
+
+    Point normal{0, 0, 0}, center{0, 0, 0};
+    double area = 0.0;
+    for (size_t k{0}; k < points.size(); ++k)
+    {
+        const Point& a = points[k];
+        const Point& b = points[(k + 1) % points.size()];
+        const Point sub_normal = cross_product(difference(b, a), difference(mean, a));
+        const double sub_area = 0.5 * std::sqrt(dot_product(sub_normal, sub_normal));
+        area += sub_area;
+        for (int j{0}; j < 3; ++j)
+        {
+            normal[j] += 0.5 * sub_normal[j];
+            center[j] += sub_area * (a[j] + b[j] + mean[j]) / 3.0;
+        }
+    }
+    m_face_areas[face] = area;
+    for (int j{0}; j < 3; ++j)
+    {
+        m_face_normals[face][j] = normal[j];
+        m_face_centers[face][j] = center[j] / area;
     }
 }
 
@@ -637,7 +695,8 @@ std::unique_ptr<Grid> Grid::create_cartesian_grid(const int dim, const std::vect
     std::vector<int> data_face_nodes(face_nodes_vector.size(), 1);
 
     auto face_nodes = std::make_shared<CompressedDataStorage<int>>(
-        num_nodes, tot_num_faces, std::move(row_ptr_face_nodes), std::move(col_ptr_face_nodes), std::move(data_face_nodes), true);
+        num_nodes, tot_num_faces, std::move(row_ptr_face_nodes), std::move(col_ptr_face_nodes),
+        std::move(data_face_nodes), true);
 
     // Create cell faces
     int tot_num_cells = num_cells[0] * num_cells[1];
@@ -801,7 +860,8 @@ std::unique_ptr<Grid> Grid::create_cartesian_grid(const int dim, const std::vect
     row_ptr[tot_num_faces] = col_idx_vector.size();
 
     auto face_cells = std::make_shared<CompressedDataStorage<int>>(
-        tot_num_faces, tot_num_cells, std::move(row_ptr), std::move(col_idx_vector), std::move(face_cell_sign_vector), true);
+        tot_num_faces, tot_num_cells, std::move(row_ptr), std::move(col_idx_vector),
+        std::move(face_cell_sign_vector), true);
 
     Grid* g = new Grid(dim, std::move(nodes), face_cells, face_nodes);
 
