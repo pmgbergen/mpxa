@@ -58,7 +58,7 @@ _LAYOUTS = {
     "row-of-fortran-array": _fortran_2d,
     "int64-indices": lambda a: a.astype(np.int64),
     "float32-values": lambda a: a.astype(np.float32),
-    "reversed-copy": lambda a: a[::-1][::-1],
+    "reversed-copy": lambda a: a[::-1].copy()[::-1],
 }
 
 
