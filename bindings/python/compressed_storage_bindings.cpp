@@ -4,6 +4,7 @@
 #include <pybind11/stl_bind.h>
 
 #include "../../include/compressed_storage.h"
+#include "array_arguments.h"
 
 namespace py = pybind11;
 
@@ -22,8 +23,8 @@ void init_compressed_storage(py::module_& m)
     py::class_<CompressedDataStorage<double>, std::shared_ptr<CompressedDataStorage<double>>>(
         m, "CompressedDataStorageDouble")
         .def(py::init(
-            [](int num_rows, int num_cols, py::array_t<int> indptr, py::array_t<int> indices,
-               py::array_t<double> data, bool csc)
+            [](int num_rows, int num_cols, ContiguousArray<int> indptr,
+               ContiguousArray<int> indices, ContiguousArray<double> data, bool csc)
             {
                 // Convert numpy arrays to std::vector. Note to self: This creates a
                 // copy of the data (which on the one hand is not ideal, but on the
@@ -52,8 +53,8 @@ void init_compressed_storage(py::module_& m)
     py::class_<CompressedDataStorage<int>, std::shared_ptr<CompressedDataStorage<int>>>(
         m, "CompressedDataStorageInt")
         .def(py::init(
-            [](int num_rows, int num_cols, py::array_t<int> indptr, py::array_t<int> indices,
-               py::array_t<int> data, bool csc)
+            [](int num_rows, int num_cols, ContiguousArray<int> indptr,
+               ContiguousArray<int> indices, ContiguousArray<int> data, bool csc)
             {
                 // Convert numpy arrays to std::vector
                 std::vector<int> indptr_vec(indptr.data(), indptr.data() + indptr.size());
