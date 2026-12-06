@@ -1,0 +1,90 @@
+// Grids built by hand from nodes, the nodes of each face and the faces of each cell,
+// shared by the tests that need grids with mixed face types or non-axis-aligned geometry.
+#pragma once
+
+#include <memory>
+#include <vector>
+
+#include "../../include/compressed_storage.h"
+#include "../../include/grid.h"
+
+namespace test_grids
+{
+using Vec = std::vector<double>;
+
+// Build a grid. `face_nodes[f]` lists the nodes of face f (in any order, as the grid does
+// not keep an order), `cell_faces[c]` the faces of cell c. The first cell of a face gets
+// sign +1 and the second -1, so that the normal of a face points out of its first cell.
+inline std::unique_ptr<Grid> build_grid(int dim, std::vector<Vec> nodes,
+                                        const std::vector<std::vector<int>>& face_nodes,
+                                        const std::vector<std::vector<int>>& cell_faces)
+{
+    const int num_nodes = nodes.size();
+    const int num_faces = face_nodes.size();
+    const int num_cells = cell_faces.size();
+
+    // face_nodes storage: rows are nodes, columns are faces.
+    std::vector<std::vector<int>> faces_of_node(num_nodes);
+    for (int f = 0; f < num_faces; ++f)
+    {
+        for (int n : face_nodes[f])
+        {
+            faces_of_node[n].push_back(f);
+        }
+    }
+    std::vector<int> fn_ptr{0}, fn_idx;
+    for (int n = 0; n < num_nodes; ++n)
+    {
+        fn_idx.insert(fn_idx.end(), faces_of_node[n].begin(), faces_of_node[n].end());
+        fn_ptr.push_back(fn_idx.size());
+    }
+    auto fn = std::make_shared<CompressedDataStorage<int>>(
+        num_nodes, num_faces, fn_ptr, fn_idx, std::vector<int>(fn_idx.size(), 1), true);
+
+    // cell_faces storage: rows are faces, columns are cells.
+    std::vector<std::vector<int>> cells_of_face(num_faces);
+    for (int c = 0; c < num_cells; ++c)
+    {
+        for (int f : cell_faces[c])
+        {
+            cells_of_face[f].push_back(c);
+        }
+    }
+    std::vector<int> cf_ptr{0}, cf_idx, cf_val;
+    for (int f = 0; f < num_faces; ++f)
+    {
+        for (size_t k = 0; k < cells_of_face[f].size(); ++k)
+        {
+            cf_idx.push_back(cells_of_face[f][k]);
+            cf_val.push_back(k == 0 ? 1 : -1);
+        }
+        cf_ptr.push_back(cf_idx.size());
+    }
+    auto cf = std::make_shared<CompressedDataStorage<int>>(num_faces, num_cells, cf_ptr, cf_idx,
+                                                           cf_val, true);
+
+    auto grid = std::make_unique<Grid>(dim, std::move(nodes), cf, fn);
+    grid->compute_geometry();
+    return grid;
+}
+
+// Two triangular prisms on top of each other, between z = 0, 1 and 2. Node t + 3 l is node
+// t of the triangle (0, 0), (1, 0), (0, 1) in layer l. Faces 0-2 are the triangles at
+// z = 0, 1, 2; faces 3-5 are the sides of the lower prism, 6-8 those of the upper.
+inline std::unique_ptr<Grid> build_two_prisms()
+{
+    std::vector<Vec> nodes;
+    for (int l = 0; l < 3; ++l)
+        for (const Vec& t : {Vec{0, 0}, Vec{1, 0}, Vec{0, 1}})
+            nodes.push_back({t[0], t[1], double(l)});
+    std::vector<std::vector<int>> faces = {{0, 1, 2}, {3, 4, 5}, {6, 7, 8}};
+    for (int l = 0; l < 2; ++l)
+    {
+        faces.push_back({3 * l + 0, 3 * l + 1, 3 * l + 3, 3 * l + 4});  // y = 0
+        faces.push_back({3 * l + 1, 3 * l + 2, 3 * l + 4, 3 * l + 5});  // x + y = 1
+        faces.push_back({3 * l + 0, 3 * l + 2, 3 * l + 3, 3 * l + 5});  // x = 0
+    }
+    return build_grid(3, nodes, faces, {{0, 1, 3, 4, 5}, {1, 2, 6, 7, 8}});
+}
+
+}  // namespace test_grids
