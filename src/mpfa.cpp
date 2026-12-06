@@ -788,7 +788,7 @@ void accumulate_bound_flux_entries(const InteractionRegion& region,
             {
                 // Scale by 1/num_nodes: the BC is given as total flux over the face.
                 bf_val.push_back(local_flux.bound_flux(face_pair.second, loc_face_pair.first) /
-                                 num_nodes_of_face[loc_face_pair.first]);
+                                 num_nodes_of_face[loc_face_pair.second]);
             }
             else
             {
@@ -959,7 +959,7 @@ void accumulate_boundary_data(
     // For each boundary face, build pressure-reconstruction and vector-source entries.
     for (const auto& loc_face_pair : loc_boundary_face_map)
     {
-        const double inv_num_nodes_of_face = 1.0 / num_nodes_of_face[loc_face_pair.first];
+        const double inv_num_nodes_of_face = 1.0 / num_nodes_of_face[loc_face_pair.second];
 
         if (const auto bc = loc_boundary_faces_type[loc_face_pair.first];
             bc.has_value() && *bc == BoundaryCondition::Dirichlet)

@@ -13,7 +13,14 @@ import mpxa
 
 import scipy.sparse as sps
 
-from fv_test_utils import BC_MIXES, MPFA_GRIDS, make_bc, make_grid, make_tensor
+from fv_test_utils import (
+    BC_MIXES,
+    MPFA_GRIDS,
+    make_bc,
+    make_grid,
+    make_tensor,
+    prism_3d,
+)
 
 
 g_1d_along_y_axis = pp.CartGrid([2])
@@ -309,6 +316,23 @@ def test_tensor_structure_is_preserved_by_conversion(
     m_pp = _discretize(_new_discr("porepy", discr_type), g, tensor, bc)
     m_cpp = _discretize(_new_discr("mpxa", discr_type), g, tensor, bc)
     _assert_close_to_porepy(m_cpp, m_pp, g, rtol=1e-13)
+
+
+@pytest.mark.parametrize("kind", ["diagonal", "full"])
+def test_dirichlet_boundary_pressure_on_prisms_agrees_with_porepy(kind):
+    """Grids with triangle and quadrilateral faces: the Dirichlet boundary pressure
+    reconstruction agrees with PorePy. (The flux matrices differ on these grids.)"""
+    g = make_grid(prism_3d)
+    tensor = make_tensor(g, kind)
+    bc = make_bc(g, "dirichlet")
+    m_pp = _discretize(_new_discr("porepy", "mpfa"), g, tensor, bc)
+    m_cpp = _discretize(_new_discr("mpxa", "mpfa"), g, tensor, bc)
+    boundary = g.tags["domain_boundary_faces"]
+    for attribute in ["bound_pressure_face", "bound_pressure_cell"]:
+        ref = m_pp[attribute].tocsr()
+        ref = sps.diags(boundary.astype(float)) @ ref
+        diff = abs(m_cpp[attribute] - ref).max()
+        assert diff <= 1e-13 * max(abs(ref).max(), 1e-2), f"{attribute}: {diff:.2e}"
 
 
 @pytest.mark.parametrize("discr_type", ["tpfa", "mpfa"])

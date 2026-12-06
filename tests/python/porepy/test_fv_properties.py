@@ -34,6 +34,7 @@ from fv_test_utils import (
     BC_MIXES,
     MPFA_GRIDS,
     TPFA_GRIDS,
+    prism_3d,
     make_bc,
     make_grid,
     make_tensor,
@@ -107,7 +108,9 @@ SLOPE = np.array([1.3, -0.7, 0.4])
 OFFSET = 0.5
 
 
-def _check_consistency(g, discr_type, tensor, bc):
+def _check_consistency(g, discr_type, tensor, bc, pressure_faces="all"):
+    """P1 (the flux of a linear field) and P2 (the pressure on the boundary faces).
+    pressure_faces restricts P2 to "all" boundary faces, "dirichlet" or "neumann"."""
     m = _discretize(g, discr_type, tensor, bc)
     p = SLOPE @ g.cell_centers + OFFSET
     boundary = _boundary_data(g, tensor, bc, SLOPE, OFFSET)
@@ -118,14 +121,18 @@ def _check_consistency(g, discr_type, tensor, bc):
 
     # The pressure on the boundary faces. Internal faces have no reconstruction.
     on_boundary = bc.is_dir | bc.is_neu
+    checked = {"all": on_boundary, "dirichlet": bc.is_dir, "neumann": bc.is_neu}[
+        pressure_faces
+    ]
     p_face = m["bound_pressure_cell"] @ p + m["bound_pressure_face"] @ boundary
     expected = SLOPE @ g.face_centers + OFFSET
-    _check_close(
-        p_face[on_boundary],
-        expected[on_boundary],
-        max(1.0, np.max(np.abs(p))),
-        "boundary pressure",
-    )
+    if np.any(checked):
+        _check_close(
+            p_face[checked],
+            expected[checked],
+            max(1.0, np.max(np.abs(p))),
+            "boundary pressure",
+        )
     for name in ["bound_pressure_cell", "bound_pressure_face"]:
         internal_rows = m[name].tocsr()[~on_boundary]
         assert internal_rows.nnz == 0, f"{name} has entries on internal faces"
@@ -216,3 +223,42 @@ def test_hydrostatic_equilibrium_with_ambient_dimension_two(discr_type):
     g = make_grid(MPFA_GRIDS["cart_2d"])
     tensor = make_tensor(g, "diagonal", contrast=1e3)
     _check_hydrostatic(g, discr_type, tensor, make_bc(g, "mixed"), ambient_dimension=2)
+
+
+# ----------------------------------------------------------------------------------
+# Grids with triangle and quadrilateral faces. Faces have different numbers of nodes, so
+# the weights that divide a face quantity between its nodes must use the node count of
+# the face itself.
+# ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["diagonal", "full"])
+@pytest.mark.parametrize("mix", BC_MIXES)
+def test_mpfa_flux_of_linear_fields_on_prisms(kind, mix):
+    g = make_grid(prism_3d)
+    tensor = make_tensor(g, kind)
+    bc = make_bc(g, mix)
+    # P2 on Dirichlet faces; Neumann faces are tested separately.
+    _check_consistency(g, "mpfa", tensor, bc, pressure_faces="dirichlet")
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "diagonal",
+        pytest.param(
+            "full",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="The pressure reconstruction on Neumann faces of prisms "
+                "differs from the linear field for full tensors (about 1e-2).",
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("mix", ["neumann", "mixed"])
+def test_mpfa_pressure_on_neumann_faces_of_prisms(kind, mix):
+    g = make_grid(prism_3d)
+    _check_consistency(
+        g, "mpfa", make_tensor(g, kind), make_bc(g, mix), pressure_faces="neumann"
+    )
