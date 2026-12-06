@@ -110,7 +110,10 @@ def convert_tensor_to_mpxa(
     elif dim == 1:
         return _mpxa.SecondOrderTensor(1, values[0, 0].size, values[0, 0])
     elif dim == 2:
-        if not np.allclose(values[0, 1], 0):
+        # The storage is chosen by exact tests: equality only selects a more general
+        # format than needed, never one that drops information. No tolerance is used,
+        # since any absolute one would discard tensors with small values.
+        if np.any(values[0, 1] != 0):
             # This is a full tensor in 2d.
             return _mpxa.SecondOrderTensor(
                 dim,
@@ -119,7 +122,7 @@ def convert_tensor_to_mpxa(
                 values[1, 1],
                 values[0, 1],
             )
-        elif not np.allclose(values[0, 0], values[1, 1], rtol=1e-10, atol=1e-14):
+        elif np.any(values[0, 0] != values[1, 1]):
             # This is an anisotropic, but diagonal tensor in 2d.
             return _mpxa.SecondOrderTensor(
                 dim,
@@ -135,10 +138,11 @@ def convert_tensor_to_mpxa(
                 values[0, 0],
             )
     elif dim == 3:
-        if not (
-            np.allclose(values[0, 1], 0, rtol=1e-10, atol=1e-14)
-            | np.allclose(values[0, 2], 0, rtol=1e-10, atol=1e-14)
-            | np.allclose(values[1, 2], 0, rtol=1e-10, atol=1e-14)
+        # Exact tests, as in 2d.
+        if (
+            np.any(values[0, 1] != 0)
+            or np.any(values[0, 2] != 0)
+            or np.any(values[1, 2] != 0)
         ):
             # This is a full tensor in 3d.
             return _mpxa.SecondOrderTensor(
@@ -151,9 +155,8 @@ def convert_tensor_to_mpxa(
                 values[0, 2],
                 values[1, 2],
             )
-        elif not (
-            np.allclose(values[0, 0], values[1, 1], rtol=1e-10, atol=1e-14)
-            | np.allclose(values[0, 0], values[2, 2], rtol=1e-10, atol=1e-14)
+        elif np.any(values[0, 0] != values[1, 1]) or np.any(
+            values[0, 0] != values[2, 2]
         ):
             # This is an anisotropic, but diagonal tensor in 3d.
             return _mpxa.SecondOrderTensor(

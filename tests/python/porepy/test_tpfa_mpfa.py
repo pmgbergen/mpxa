@@ -261,6 +261,56 @@ def test_agreement_with_porepy_for_boundary_mixes_and_tensors(
     _assert_close_to_porepy(m_cpp, m_pp, g, rtol=1e-13)
 
 
+def _tensor_from_components(g: pp.Grid, scale: float, **components):
+    """Constant tensor with the given components (kxx, kyy, kzz, kxy, kxz, kyz), all
+    multiplied by scale. Components that are not given are zero (kzz is 1 in 2d)."""
+    ones = np.ones(g.num_cells) * scale
+    return pp.SecondOrderTensor(**{k: v * ones for k, v in components.items()})
+
+
+# Tensors whose structure the conversion to mpxa must preserve: components that are
+# equal in some pairs only, a single off-diagonal component, and tiny magnitudes.
+_TENSORS_3D = {
+    "xx=yy!=zz": dict(kxx=1.0, kyy=1.0, kzz=5.0),
+    "xx=zz!=yy": dict(kxx=1.0, kyy=5.0, kzz=1.0),
+    "yy=zz!=xx": dict(kxx=5.0, kyy=1.0, kzz=1.0),
+    "only-xy": dict(kxx=2.0, kyy=3.0, kzz=5.0, kxy=0.7),
+    "only-xz": dict(kxx=2.0, kyy=3.0, kzz=5.0, kxz=0.5),
+    "only-yz": dict(kxx=2.0, kyy=3.0, kzz=5.0, kyz=-0.9),
+    "tiny-offdiagonal": dict(kxx=1.0, kyy=1.0, kzz=1.0, kxy=1e-9),
+}
+_TENSORS_2D = {
+    "xx=yy": dict(kxx=1.0, kyy=1.0),
+    "diagonal": dict(kxx=2.0, kyy=3.0),
+    "full": dict(kxx=2.0, kyy=3.0, kxy=0.7),
+    "tiny-offdiagonal": dict(kxx=1.0, kyy=1.0, kxy=1e-9),
+}
+
+
+@pytest.mark.parametrize("discr_type", ["tpfa", "mpfa"])
+@pytest.mark.parametrize("scale", [1.0, 1e-12])
+@pytest.mark.parametrize(
+    "grid_name, components",
+    [("cart_3d", c) for c in _TENSORS_3D.values()]
+    + [("simplex_3d", c) for c in _TENSORS_3D.values()]
+    + [("perturbed_2d", c) for c in _TENSORS_2D.values()],
+    ids=[f"cart_3d-{n}" for n in _TENSORS_3D]
+    + [f"simplex_3d-{n}" for n in _TENSORS_3D]
+    + [f"perturbed_2d-{n}" for n in _TENSORS_2D],
+)
+def test_tensor_structure_is_preserved_by_conversion(
+    grid_name, components, scale, discr_type
+):
+    """The conversion chooses isotropic, diagonal or full storage from the tensor. It
+    must never drop a component, however small the values are in absolute terms."""
+    g = make_grid(MPFA_GRIDS[grid_name])
+    tensor = _tensor_from_components(g, scale, **components)
+    bc = make_bc(g, "mixed")
+    m_pp = _discretize(_new_discr("porepy", discr_type), g, tensor, bc)
+    m_cpp = _discretize(_new_discr("mpxa", discr_type), g, tensor, bc)
+    _assert_close_to_porepy(m_cpp, m_pp, g, rtol=1e-13)
+
+
 @pytest.mark.parametrize("discr_type", ["tpfa", "mpfa"])
 @pytest.mark.parametrize("grid_name", ["cart_2d", "perturbed_2d", "simplex_3d"])
 def test_rediscretization_with_new_data(grid_name, discr_type):
