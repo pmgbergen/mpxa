@@ -1048,6 +1048,13 @@ ScalarDiscretization mpfa(const Grid& grid, const SecondOrderTensor& tensor,
         return tpfa(grid, tensor, bc_map);
     }
 
+    // Every boundary face needs a boundary condition; `at` throws std::out_of_range if
+    // one is missing, as in tpfa.
+    for (const int face : grid.boundary_faces())
+    {
+        bc_map.at(face);
+    }
+
     std::vector<int> num_nodes_of_face = count_nodes_of_faces(grid);
     std::vector<int> num_faces_of_cell = count_faces_of_cells(grid);
 
