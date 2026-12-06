@@ -244,6 +244,15 @@ TEST_F(MPFA, VectorSourceMatrixDimensions2d)
     EXPECT_EQ(discr_2d.vector_source->num_cols(), grid_2d->num_cells() * 3);
 }
 
+// A boundary face without a boundary condition is an error.
+TEST_F(MPFA, MissingBoundaryConditionThrows)
+{
+    auto incomplete = bc_map_2d;
+    incomplete.erase(0);
+    SecondOrderTensor k(2, grid_2d->num_cells(), std::vector<double>(grid_2d->num_cells(), 1.0));
+    EXPECT_THROW(mpfa(*grid_2d, k, incomplete), std::out_of_range);
+}
+
 // Robin BC on any face must throw std::logic_error.
 TEST_F(MPFA, RobinBoundaryThrows)
 {

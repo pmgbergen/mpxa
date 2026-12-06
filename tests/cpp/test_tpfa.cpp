@@ -553,6 +553,14 @@ class TPFA : public ::testing::Test
     }
 };
 
+// A boundary face without a boundary condition is an error.
+TEST_F(TPFA, MissingBoundaryConditionThrows)
+{
+    auto incomplete = bc_map;
+    incomplete.erase(0);
+    EXPECT_THROW(tpfa(*grid, tensor, incomplete), std::out_of_range);
+}
+
 // Test that a Robin boundary condition throws std::logic_error.
 TEST_F(TPFA, RobinBoundaryThrows)
 {
