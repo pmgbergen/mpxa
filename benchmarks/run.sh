@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the TPFA/MPFA benchmark cases, one process per case, and write
 # [{"name", "times", "peak_mb"}, ...] to the JSON file given as argument.
-# Uses the Release build copied into src/mpxa (see /opt/agent/scripts/check.sh).
+# Requires the `_mpxa*.so` of a Release build in src/mpxa.
 set -euo pipefail
 out=${1:?usage: run.sh OUTPUT.json}
 here=$(cd "$(dirname "$0")" && pwd)
