@@ -307,3 +307,68 @@ TEST(GridGeometry2d, TrapezoidFacesAndArea)
     expect_face(*g, 3, 1.0, {-1, 0}, {0, 0.5});
     EXPECT_NEAR(g->cell_volume(0), 1.5, TOL);
 }
+
+TEST(GridGeometry2d, TrapezoidCentroidIsNotTheMeanOfTheFaceCenters)
+{
+    // The centroid of the quadrilateral (0, 0), (2, 0), (1, 1), (0, 1) is (7/9, 4/9): a
+    // unit square with centroid (1/2, 1/2) and a triangle with centroid (4/3, 1/3), of areas
+    // 1 and 1/2. The mean of the face centers is (3/4, 1/2).
+    const auto g = build_trapezoid();
+    expect_vec_near(g->cell_center(0), {7.0 / 9, 4.0 / 9});
+}
+
+TEST(GridGeometry3d, TetrahedronCentroidIsTheMeanOfTheVertices)
+{
+    const auto g = build_unit_tetrahedron();
+    expect_vec_near(g->cell_center(0), {0.25, 0.25, 0.25});
+}
+
+TEST(GridGeometry3d, TiltedTopHexahedronCentroidAndVolume)
+{
+    // Integrals over [0, 1]^2 x [0, 1 + x / 2]: volume 5/4, first moments of x, y and z
+    // are 2/3, 5/8 and 19/24, so the centroid is (8/15, 1/2, 19/30). The mean of the face
+    // centers is (0.5, 0.5, 0.625).
+    const auto g = build_hexahedron(tilted_top_nodes());
+    expect_vec_near(g->cell_center(0), {8.0 / 15, 0.5, 19.0 / 30});
+    EXPECT_NEAR(g->cell_volume(0), 1.25, TOL);
+}
+
+TEST(GridGeometry3d, PrismCentroidsAreTheMeanOfTheVertices)
+{
+    const auto g = build_two_prisms();
+    expect_vec_near(g->cell_center(0), {1.0 / 3, 1.0 / 3, 0.5});
+    expect_vec_near(g->cell_center(1), {1.0 / 3, 1.0 / 3, 1.5});
+}
+
+TEST(GridGeometry3d, ShearedAndRotatedCubesHaveTheCenterOfTheCube)
+{
+    const auto rot = rotation_about_general_axis(0.7);
+    for (const auto& m : {rot, SHEAR})
+    {
+        const auto g = build_hexahedron(mapped_unit_cube(m));
+        expect_vec_near(g->cell_center(0), mat_vec(m, {0.5, 0.5, 0.5}));
+    }
+}
+
+TEST(GridGeometry1d, FacesAreUnitPointsAndCellsAreIntervals)
+{
+    const auto g = Grid::create_cartesian_grid(1, {4}, {2.0});
+    g->compute_geometry();
+    for (int f = 0; f < g->num_faces(); ++f)
+    {
+        EXPECT_DOUBLE_EQ(g->face_area(f), 1.0);
+        EXPECT_DOUBLE_EQ(std::abs(g->face_normal(f)[0]), 1.0);
+        EXPECT_DOUBLE_EQ(g->face_center(f)[0], 0.5 * f);
+    }
+    for (int c = 0; c < g->num_cells(); ++c)
+    {
+        EXPECT_DOUBLE_EQ(g->cell_volume(c), 0.5);
+        EXPECT_DOUBLE_EQ(g->cell_center(c)[0], 0.5 * c + 0.25);
+        // The normal points out of the cell for faces with positive sign.
+        for (int f : g->faces_of_cell(c))
+        {
+            const double outward = g->face_center(f)[0] > g->cell_center(c)[0] ? 1.0 : -1.0;
+            EXPECT_EQ(g->face_normal(f)[0] * g->sign_of_face_cell(f, c), outward);
+        }
+    }
+}
