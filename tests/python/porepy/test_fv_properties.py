@@ -30,143 +30,20 @@ import porepy as pp
 import pytest
 
 import mpxa
+from fv_test_utils import (
+    BC_MIXES,
+    MPFA_GRIDS,
+    TPFA_GRIDS,
+    make_bc,
+    make_grid,
+    make_tensor,
+)
 
 KEY = "flow"
 
 # Relative tolerance for the identities below. The part of the error that comes from the
 # floating point arithmetic is about 1e-14 for these grids and contrasts.
 TOL = 1e-12
-
-
-# ----------------------------------------------------------------------------------
-# Grids
-# ----------------------------------------------------------------------------------
-
-
-def _rotation(angle_x: float, angle_z: float) -> np.ndarray:
-    cx, sx = np.cos(angle_x), np.sin(angle_x)
-    cz, sz = np.cos(angle_z), np.sin(angle_z)
-    rot_x = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
-    rot_z = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
-    return rot_z @ rot_x
-
-
-def _perturb_interior_nodes(g: pp.Grid, lengths, amplitude: float, seed: int) -> None:
-    """Move the nodes in the interior of the box [0, lengths], in the directions
-    where they are interior, by at most amplitude times the mesh size."""
-    rng = np.random.default_rng(seed)
-    for d, length in enumerate(lengths):
-        x = g.nodes[d]
-        h = length / (len(np.unique(np.round(x, 12))) - 1)
-        interior = (x > 1e-12) & (x < length - 1e-12)
-        shift = amplitude * h * rng.uniform(-1, 1, g.num_nodes)
-        g.nodes[d, interior] += shift[interior]
-
-
-def _perturbed_2d() -> pp.Grid:
-    g = pp.CartGrid([5, 4], [2.0, 1.5])
-    _perturb_interior_nodes(g, [2.0, 1.5], 0.25, seed=1)
-    return g
-
-
-def _tilted_2d() -> pp.Grid:
-    """Perturbed quadrilaterals in a plane that is not aligned with the axes."""
-    g = _perturbed_2d()
-    g.nodes = _rotation(0.4, 0.7) @ g.nodes
-    return g
-
-
-def _tilted_top_3d() -> pp.Grid:
-    """Hexahedra with planar faces that are not parallelepipeds: the top is tilted and
-    the box is sheared."""
-    g = pp.CartGrid([3, 2, 3], [1.0, 0.7, 1.3])
-    g.nodes[2] *= 1 + 0.5 * g.nodes[0]
-    shear = np.array([[1.0, 0.2, 0.1], [0.0, 1.0, 0.15], [0.1, 0.0, 1.0]])
-    g.nodes = shear @ g.nodes
-    return g
-
-
-def _tilted_1d() -> pp.Grid:
-    g = pp.CartGrid([5], [2.0])
-    g.nodes = _rotation(0.3, 0.9) @ g.nodes
-    return g
-
-
-def _simplex_2d() -> pp.Grid:
-    return pp.StructuredTriangleGrid([4, 3], [2.0, 1.5])
-
-
-def _simplex_3d() -> pp.Grid:
-    return pp.StructuredTetrahedralGrid([2, 2, 2])
-
-
-def _cart_2d() -> pp.Grid:
-    return pp.CartGrid([4, 3], [2.0, 1.5])
-
-
-def _cart_3d() -> pp.Grid:
-    return pp.CartGrid([3, 2, 3], [1.0, 0.7, 1.3])
-
-
-def _cart_1d() -> pp.Grid:
-    return pp.CartGrid([5], [2.0])
-
-
-MPFA_GRIDS = {
-    "cart_2d": _cart_2d,
-    "perturbed_2d": _perturbed_2d,
-    "tilted_2d": _tilted_2d,
-    "simplex_2d": _simplex_2d,
-    "cart_3d": _cart_3d,
-    "tilted_top_3d": _tilted_top_3d,
-    "simplex_3d": _simplex_3d,
-    "cart_1d": _cart_1d,
-    "tilted_1d": _tilted_1d,
-}
-
-# K-orthogonal grids: Cartesian, in the coordinate axes.
-TPFA_GRIDS = {"cart_1d": _cart_1d, "cart_2d": _cart_2d, "cart_3d": _cart_3d}
-
-
-def _make_grid(factory) -> pp.Grid:
-    g = factory()
-    g.compute_geometry()
-    return g
-
-
-# ----------------------------------------------------------------------------------
-# Data
-# ----------------------------------------------------------------------------------
-
-BC_MIXES = ["dirichlet", "neumann", "mixed"]
-
-
-def _bc(g: pp.Grid, mix: str) -> pp.BoundaryCondition:
-    """Boundary condition: all Dirichlet, all Neumann, or every second face Dirichlet."""
-    bc = pp.BoundaryCondition(g)
-    faces = g.get_all_boundary_faces()
-    if mix == "dirichlet":
-        dirichlet = faces
-    elif mix == "neumann":
-        dirichlet = faces[:0]
-    else:
-        dirichlet = faces[::2]
-    bc.is_dir[dirichlet] = True
-    bc.is_neu[dirichlet] = False
-    return bc
-
-
-def _tensor(g: pp.Grid, kind: str, contrast: float = 1.0) -> pp.SecondOrderTensor:
-    """Symmetric positive definite tensor with distinct diagonal entries. If contrast
-    is larger than 1, the tensor of each cell is scaled by a random factor in
-    [1, contrast]."""
-    rng = np.random.default_rng(11)
-    scale = contrast ** rng.uniform(0, 1, g.num_cells) if contrast > 1 else 1.0
-    e = np.ones(g.num_cells) * scale
-    if kind == "diagonal":
-        return pp.SecondOrderTensor(2 * e, 3 * e, 5 * e)
-    assert kind == "full"
-    return pp.SecondOrderTensor(2 * e, 3 * e, 5 * e, 0.7 * e, 0.5 * e, -0.9 * e)
 
 
 def _discretize(g, discr_type, tensor, bc, ambient_dimension=3) -> dict:
@@ -295,35 +172,37 @@ def _check_hydrostatic(g, discr_type, tensor, bc, ambient_dimension=3):
 @pytest.mark.parametrize("kind", ["diagonal", "full"])
 @pytest.mark.parametrize("mix", BC_MIXES)
 def test_mpfa_reproduces_linear_fields(grid_name, kind, mix):
-    g = _make_grid(MPFA_GRIDS[grid_name])
-    _check_consistency(g, "mpfa", _tensor(g, kind), _bc(g, mix))
+    g = make_grid(MPFA_GRIDS[grid_name])
+    _check_consistency(g, "mpfa", make_tensor(g, kind), make_bc(g, mix))
 
 
 @pytest.mark.parametrize("grid_name", MPFA_GRIDS)
 @pytest.mark.parametrize("kind", ["diagonal", "full"])
 @pytest.mark.parametrize("mix", BC_MIXES)
 def test_mpfa_hydrostatic_equilibrium(grid_name, kind, mix):
-    g = _make_grid(MPFA_GRIDS[grid_name])
-    _check_hydrostatic(g, "mpfa", _tensor(g, kind, contrast=1e3), _bc(g, mix))
+    g = make_grid(MPFA_GRIDS[grid_name])
+    _check_hydrostatic(g, "mpfa", make_tensor(g, kind, contrast=1e3), make_bc(g, mix))
 
 
 @pytest.mark.parametrize("grid_name", TPFA_GRIDS)
 @pytest.mark.parametrize("mix", BC_MIXES)
 def test_tpfa_reproduces_linear_fields_on_k_orthogonal_grids(grid_name, mix):
-    g = _make_grid(TPFA_GRIDS[grid_name])
-    _check_consistency(g, "tpfa", _tensor(g, "diagonal"), _bc(g, mix))
+    g = make_grid(TPFA_GRIDS[grid_name])
+    _check_consistency(g, "tpfa", make_tensor(g, "diagonal"), make_bc(g, mix))
 
 
 @pytest.mark.parametrize("grid_name", TPFA_GRIDS)
 @pytest.mark.parametrize("mix", BC_MIXES)
 def test_tpfa_hydrostatic_equilibrium_on_k_orthogonal_grids(grid_name, mix):
-    g = _make_grid(TPFA_GRIDS[grid_name])
-    _check_hydrostatic(g, "tpfa", _tensor(g, "diagonal", contrast=1e3), _bc(g, mix))
+    g = make_grid(TPFA_GRIDS[grid_name])
+    _check_hydrostatic(
+        g, "tpfa", make_tensor(g, "diagonal", contrast=1e3), make_bc(g, mix)
+    )
 
 
 @pytest.mark.parametrize("discr_type", ["tpfa", "mpfa"])
 def test_hydrostatic_equilibrium_with_ambient_dimension_two(discr_type):
     """For a 2d grid in the xy-plane the vector source has two components per cell."""
-    g = _make_grid(_cart_2d)
-    tensor = _tensor(g, "diagonal", contrast=1e3)
-    _check_hydrostatic(g, discr_type, tensor, _bc(g, "mixed"), ambient_dimension=2)
+    g = make_grid(MPFA_GRIDS["cart_2d"])
+    tensor = make_tensor(g, "diagonal", contrast=1e3)
+    _check_hydrostatic(g, discr_type, tensor, make_bc(g, "mixed"), ambient_dimension=2)
