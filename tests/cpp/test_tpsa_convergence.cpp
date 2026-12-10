@@ -277,9 +277,19 @@ class TpsaConvergence : public ::testing::TestWithParam<std::tuple<Case, double>
 // inclusion, see `inclusion_3d` below.
 //
 // In the region where u is small (the stiff inclusion, or the outside when the inclusion is
-// soft), the relative errors printed are far above 1 on the coarse grids: u there is 1e6 times
-// smaller than in the other region, and the error is dominated by what the other region
-// pollutes it with (the rate of the absolute error is still the one that is checked).
+// soft), the relative errors of u printed are far above 1 on the coarse grids: u there is 1e6
+// times smaller than in the other region (the rate of the absolute error is what is checked).
+// The exact r does not depend on mu, but its error follows that of u, so its relative error also
+// exceeds 1 on the coarse grids when lambda/mu_min is large (mu_in = 1e-6, or lambda = 1e10).
+//
+// The pressure error of HET at large lambda/mu is of another kind. With Dirichlet data on the
+// whole boundary, the mean of p is fixed only by the cell term -|w|/lambda, so the mean of the
+// error equals lambda times the midpoint-rule error of the integral of div u (which is zero).
+// With u = g/mu this is lambda/mu times the quadrature error of div g, in the region with the
+// smallest mu. That error is O(h^2) but, multiplied by lambda/mu, can be as large as 1e11 (2d,
+// n = 64, lambda = 1e10), against 3 to 35 for the error without its mean. Where it dominates, the
+// measured p rate follows the quadrature rate and the bound on p checks little. u and r do not
+// depend on the mean of p.
 TEST_P(TpsaConvergence, ObservedRates)
 {
     const auto& [c, lambda] = GetParam();
@@ -349,8 +359,10 @@ const std::vector<int> cells_2d_het{8, 16, 32, 64, 128};
 // Bounds in the 3d inclusion (an octant of 2-8 cells per side at these levels; the rates
 // still rise with refinement: r 0.38 -> 0.98 for mu_in = 1e-6 and u 1.17 -> 1.51 for
 // mu_in = 1e6 from the levels 4-8 to 8-16, as in 2d). 3d at 32 cells per side needs a faster
-// solver than sparse LU. The measured minima are u 1.49 and r 0.98, so u >= 1.4 still detects
-// first order in u; r >= 0.9 detects only a breakdown below first order.
+// solver than sparse LU. With a constant mu (mu_in = 1) the same solution gives, at these levels,
+// u 1.79 outside and 1.72 in the octant, so part of the shortfall comes from the solution, not
+// from the contrast or the width of the inclusion. The measured minima are u 1.49 and r 0.98, so u
+// >= 1.4 still detects first order in u; r >= 0.9 detects only a breakdown below first order.
 const Bounds inclusion_3d{1.4, 0.9, 0.9};
 #else
 const std::vector<int> cells_2d{4, 8, 16, 32}, cells_3d{2, 4, 8};
