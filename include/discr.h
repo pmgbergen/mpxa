@@ -49,9 +49,23 @@ struct TpsaDiscretization
     std::shared_ptr<CompressedDataStorage<double>> solid_mass_total_pressure;  // F x C
 };
 
-// TPSA (Nordbotten and Keilegavlen, CAMWA 197 (2025), eq. (3.7)-(3.8), (A2.26)) for a
-// cell-wise shear modulus `shear_modulus` (one positive value per cell). The grid must have
-// its geometry set.
+// Two-point stress approximation of Nordbotten and Keilegavlen, CAMWA 197 (2025) 259-294,
+// for linear elasticity in the variables of eq. (1.10): displacement u, rotation r and solid
+// pressure p. `shear_modulus` holds one positive value per cell; it may jump between cells.
+// The grid must have its geometry set (face areas, normals and centres, cell centres) and
+// every face must have one or two cells; boundary faces carry homogeneous Dirichlet
+// conditions for u (eq. (A2.26)), and there is no boundary matrix.
+//
+// The face stress, rotation flux and solid mass flux of eq. (3.7), (3.8), (1.15) are
+//   sigma = stress u + stress_rotation r + stress_total_pressure p,
+//   tau   = rotation_displacement u + rotation_rotation r,
+//   ups   = solid_mass_displacement u + solid_mass_total_pressure p,
+// and the cell system (3.9) is obtained by adding the divergence of these fluxes and the
+// cell terms -|w| mu^-1 r and -|w| lambda^-1 p, which depend on cell volumes and the Lame
+// parameter lambda and are left to the caller. Every matrix couples a face only to the
+// cells of that face. Throws std::invalid_argument for a wrong size or a non-positive or
+// non-finite shear modulus and std::runtime_error for a face at zero distance from a cell
+// centre.
 TpsaDiscretization tpsa(const Grid& grid, std::span<const double> shear_modulus);
 
 #endif  // FV_DISCR_H
