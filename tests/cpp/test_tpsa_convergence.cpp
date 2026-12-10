@@ -91,6 +91,7 @@ Solution solution(const std::string& name, int nd)
 struct Errors
 {
     double u, r, p;              // absolute discrete L2 errors
+    double p_centred;            // error of p with its volume-weighted mean over the domain removed
     double u_rel, r_rel, p_rel;  // divided by the discrete L2 norm of the exact field
 };
 
@@ -204,6 +205,15 @@ std::array<Errors, 2> solve_and_measure(const Grid& grid, const Solution& sol,
         return std::sqrt(s);
     };
     auto relative = [](double error, double scale) { return scale > 0 ? error / scale : 0.0; };
+    // The mean of the error of p over the whole domain, which the cell term of the p equation
+    // fixes, is removed for `p_centred`.
+    double volume = 0.0, mean_error = 0.0;
+    for (int c = 0; c < nc; ++c)
+    {
+        volume += grid.cell_volume(c);
+        mean_error += grid.cell_volume(c) * (p_h(c) - exact_p(c));
+    }
+    const Vec p_error_centred = (p_h - exact_p).array() - mean_error / volume;
     std::array<Errors, 2> out;
     for (int reg = 0; reg < 2; ++reg)
     {
@@ -211,6 +221,7 @@ std::array<Errors, 2> solve_and_measure(const Grid& grid, const Solution& sol,
         e.u = norm(u_h - exact_u, nd, reg);
         e.r = norm(r_h - exact_r, nr, reg);
         e.p = norm(p_h - exact_p, 1, reg);
+        e.p_centred = norm(p_error_centred, 1, reg);
         e.u_rel = relative(e.u, norm(exact_u, nd, reg));
         e.r_rel = relative(e.r, norm(exact_r, nr, reg));
         e.p_rel = relative(e.p, norm(exact_p, 1, reg));
@@ -288,8 +299,9 @@ class TpsaConvergence : public ::testing::TestWithParam<std::tuple<Case, double>
 // With u = g/mu this is lambda/mu times the quadrature error of div g, in the region with the
 // smallest mu. That error is O(h^2) but, multiplied by lambda/mu, can be as large as 1e11 (2d,
 // n = 64, lambda = 1e10), against 3 to 35 for the error without its mean. Where it dominates, the
-// measured p rate follows the quadrature rate and the bound on p checks little. u and r do not
-// depend on the mean of p.
+// measured p rate follows the quadrature rate and the bound on p checks little. The rate of the
+// error of p with its volume-weighted mean removed is therefore checked as well, against the
+// same bound. u and r do not depend on the mean of p.
 TEST_P(TpsaConvergence, ObservedRates)
 {
     const auto& [c, lambda] = GetParam();
@@ -311,8 +323,8 @@ TEST_P(TpsaConvergence, ObservedRates)
         {
             const auto& e = errors.back()[reg];
             std::cout << "    n = " << n << " region " << reg << "  e_u = " << e.u
-                      << " e_r = " << e.r << " e_p = " << e.p << "  (relative " << e.u_rel << ", "
-                      << e.r_rel << ", " << e.p_rel << ")\n";
+                      << " e_r = " << e.r << " e_p = " << e.p << " e_p_centred = " << e.p_centred
+                      << "  (relative " << e.u_rel << ", " << e.r_rel << ", " << e.p_rel << ")\n";
         }
     }
     for (int reg = 0; reg < num_regions; ++reg)
@@ -320,13 +332,14 @@ TEST_P(TpsaConvergence, ObservedRates)
         const auto& coarse = errors[errors.size() - 2][reg];
         const auto& fine = errors.back()[reg];
         const double ru = rate(coarse.u, fine.u), rr = rate(coarse.r, fine.r),
-                     rp = rate(coarse.p, fine.p);
+                     rp = rate(coarse.p, fine.p), rpc = rate(coarse.p_centred, fine.p_centred);
         std::cout << "    region " << reg << " rates u " << ru << " r " << rr << " p " << rp
-                  << "\n";
+                  << " p centred " << rpc << "\n";
         const Bounds bounds = reg == 1 ? c.inclusion : Bounds{};
         EXPECT_GE(ru, bounds.u) << "region " << reg;
         EXPECT_GE(rr, bounds.r) << "region " << reg;
         EXPECT_GE(rp, bounds.p) << "region " << reg;
+        EXPECT_GE(rpc, bounds.p) << "region " << reg << " (p without its mean)";
     }
 }
 
