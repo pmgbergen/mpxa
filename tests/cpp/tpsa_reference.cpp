@@ -101,7 +101,12 @@ Dense to_dense(const CompressedDataStorage<double>& m)
 
 std::vector<std::string> case_names()
 {
-    return {"cart_2d", "tensor_2d", "tri_2d", "cart_3d", "tet_3d"};
+    std::vector<std::string> names{"cart_2d", "tensor_2d", "tri_2d", "cart_3d", "tet_3d"};
+    for (const char* grid :
+         {"perturbed_2d", "mixed_2d", "tri_2d_unstructured", "prism_3d", "perturbed_hex_3d",
+          "tet_3d_large", "single_cell_2d", "single_cell_3d"})
+        for (const char* mu : {"_const", "_contrast"}) names.push_back(std::string(grid) + mu);
+    return names;
 }
 
 Case read_case(const std::string& name)
