@@ -348,14 +348,23 @@ TEST(TpsaDetail, CellFaceDistanceOnRotatedFace)
     auto normals = grid->face_normals();
     auto centers = grid->face_centers();
     auto cell_centers = grid->cell_centers();
+    auto areas = grid->face_areas();
     normals[0] = {1.2, 1.6};  // length 2, direction (0.6, 0.8)
+    areas[0] = 2.0;
     centers[0] = {1.0, 1.0};
     cell_centers[0] = {0.0, 0.0};
     grid->set_face_normals(normals);
     grid->set_face_centers(centers);
     grid->set_cell_centers(cell_centers);
-    // |N . (x_f - x_c)| / |N| = (0.6 + 0.8) = 1.4.
+    grid->set_face_areas(areas);
+    // |N . (x_f - x_c)| / |k| = (0.6 + 0.8) = 1.4.
     EXPECT_NEAR(tpsa_detail::cell_face_distance(*grid, 0, 0), 1.4, 1e-15);
+
+    // A face whose area vector is shorter than its area (non-planar face): the normal is
+    // divided by the area. |N| = 2, |k| = 2.5: 2.8 / 2.5 = 1.12.
+    areas[0] = 2.5;
+    grid->set_face_areas(areas);
+    EXPECT_NEAR(tpsa_detail::cell_face_distance(*grid, 0, 0), 1.12, 1e-15);
 }
 
 TEST(TpsaDetail, BuildPatternOnTwoByTwoGrid)

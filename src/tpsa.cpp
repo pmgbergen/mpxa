@@ -33,13 +33,10 @@ double cell_face_distance(const Grid& grid, int face, int cell)
     const auto& normal = grid.face_normal(face);
     const auto& face_center = grid.face_center(face);
     const auto& cell_center = grid.cell_center(cell);
-    double normal_norm_squared = 0, projection = 0;
+    double projection = 0;
     for (int d = 0; d < grid.dim(); ++d)
-    {
-        normal_norm_squared += normal[d] * normal[d];
         projection += normal[d] * (face_center[d] - cell_center[d]);
-    }
-    const double distance = std::abs(projection) / std::sqrt(normal_norm_squared);
+    const double distance = std::abs(projection) / grid.face_area(face);
     if (!(distance > 0) || !std::isfinite(distance))
         throw std::runtime_error("tpsa: zero or non-finite cell-face distance at face " +
                                  std::to_string(face));
