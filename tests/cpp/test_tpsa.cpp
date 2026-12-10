@@ -7,6 +7,7 @@
 
 #include "../../include/discr.h"
 #include "../../include/tpsa_detail.h"
+#include "hand_built_grids.h"
 #include "tpsa_reference.h"
 
 using tpsa_reference::Dense;
@@ -449,4 +450,15 @@ TEST(Tpsa, ThrowsForZeroCellFaceDistance)
     cell_centers[0] = grid->face_center(f);  // cell centre on one of its faces
     grid->set_cell_centers(cell_centers);
     EXPECT_THROW(tpsa(*grid, std::vector<double>(2, 1.0)), std::runtime_error);
+}
+
+// Three triangles that all contain the face (0, 0)-(1, 0): not a valid grid for a
+// finite volume method, which tpsa() must report instead of dropping a cell.
+TEST(Tpsa, RejectsFaceWithMoreThanTwoCells)
+{
+    const std::vector<test_grids::Vec> nodes = {{0, 0}, {1, 0}, {0.5, 1}, {0.5, -1}, {0.5, 2}};
+    const std::vector<std::vector<int>> face_nodes = {{0, 1}, {0, 2}, {1, 2}, {0, 3},
+                                                      {1, 3}, {0, 4}, {1, 4}};
+    auto grid = test_grids::build_grid(2, nodes, face_nodes, {{0, 1, 2}, {0, 3, 4}, {0, 5, 6}});
+    EXPECT_THROW(tpsa(*grid, std::vector<double>(3, 1.0)), std::invalid_argument);
 }
