@@ -88,6 +88,20 @@ inline std::unique_ptr<Grid> build_two_prisms()
     return build_grid(3, nodes, faces, {{0, 1, 3, 4, 5}, {1, 2, 6, 7, 8}});
 }
 
+// A grid with the topology of `cart` and the given nodes; the geometry is computed by mpxa.
+inline std::unique_ptr<Grid> with_moved_nodes(const Grid& cart, std::vector<Vec> nodes)
+{
+    const auto& cf = cart.cell_faces();
+    const auto& fn = cart.face_nodes();
+    auto cell_faces = std::make_shared<CompressedDataStorage<int>>(
+        cf.num_rows(), cf.num_cols(), cf.row_ptr(), cf.col_idx(), cf.data(), true);
+    auto face_nodes = std::make_shared<CompressedDataStorage<int>>(
+        fn.num_rows(), fn.num_cols(), fn.row_ptr(), fn.col_idx(), fn.data(), true);
+    auto grid = std::make_unique<Grid>(cart.dim(), std::move(nodes), cell_faces, face_nodes);
+    grid->compute_geometry();
+    return grid;
+}
+
 // Tensor-product grid with the topology of a Cartesian grid on the unit square or cube,
 // stretched by a different smooth monotone map in each direction. Its faces are
 // axis-aligned and the cell centres lie on the lines between neighbours (face-orthogonal,
@@ -100,15 +114,7 @@ inline std::unique_ptr<Grid> stretched_cartesian(const std::vector<int>& n)
     const double amplitude[3] = {0.15, 0.10, 0.12};
     for (auto& node : nodes)
         for (int d = 0; d < nd; ++d) node[d] += amplitude[d] * std::sin(M_PI * node[d]);
-    const auto& cf = cart->cell_faces();
-    const auto& fn = cart->face_nodes();
-    auto cell_faces = std::make_shared<CompressedDataStorage<int>>(
-        cf.num_rows(), cf.num_cols(), cf.row_ptr(), cf.col_idx(), cf.data(), true);
-    auto face_nodes = std::make_shared<CompressedDataStorage<int>>(
-        fn.num_rows(), fn.num_cols(), fn.row_ptr(), fn.col_idx(), fn.data(), true);
-    auto grid = std::make_unique<Grid>(nd, nodes, cell_faces, face_nodes);
-    grid->compute_geometry();
-    return grid;
+    return with_moved_nodes(*cart, std::move(nodes));
 }
 
 }  // namespace test_grids
