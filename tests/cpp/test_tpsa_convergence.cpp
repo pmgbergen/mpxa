@@ -1,12 +1,13 @@
 // Convergence of TPSA for manufactured solutions of the elasticity problem (1.14), (1.15) of
-// Nordbotten and Keilegavlen, CAMWA 197 (2025), see tpsa_manufactured.h, with a shear modulus
-// of 1. The cell system (3.9)
+// Nordbotten and Keilegavlen, CAMWA 197 (2025), see tpsa_manufactured.h: MS1 and MS2 with a
+// shear modulus of 1, and HET with mu = 1 outside and mu_in in the quarter (octant) of the
+// unit square (cube) where all coordinates exceed 1/2. The cell system (3.9)
 //   div sigma = |w| f^u,  div tau - |w| mu^-1 r = |w| f^r,  div ups - |w| lambda^-1 p = |w| f^p
 // is assembled from the face matrices of tpsa(), with the sources evaluated at the cell
 // centres (midpoint rule), and solved with a sparse direct solver. The discrete L2 errors of
 // u, r and p at the cell centres,
 //   e_X = (sum_i |w_i| |X_h,i - X(x_i)|^2)^(1/2),
-// are compared on successively refined grids. Rates
+// are compared on successively refined grids, separately in the two regions of HET. Rates
 // do not depend on a scaling of the error, so absolute errors are used for them (the exact p
 // of MS1 is zero); relative errors are printed.
 #include <gtest/gtest.h>
@@ -63,8 +64,8 @@ using Field = void (*)(const double*, double*);
 
 // The manufactured solution of one problem and dimension.
 // `displacement` is u times mu, and the forces and `div_displacement` are the mu-free parts
-// of tpsa_manufactured.h: for a shear modulus mu, u = displacement / mu, f^r = force_rotation / mu
-// and f^p = div_displacement / mu - p / lambda (mu = 1 for MS1 and MS2).
+// of tpsa_manufactured.h: in a region of shear modulus mu, u = displacement / mu,
+// f^r = force_rotation / mu and f^p = div_displacement / mu - p / lambda.
 struct Solution
 {
     Field displacement, rotation, pressure, force_displacement, force_rotation, div_displacement;
@@ -81,7 +82,8 @@ Solution solution(const std::string& name, int nd)
 {
     using namespace tpsa_manufactured;
     if (name == "MS1") return nd == 2 ? TPSA_SOLUTION(ms1_2d) : TPSA_SOLUTION(ms1_3d);
-    return nd == 2 ? TPSA_SOLUTION(ms2_2d) : TPSA_SOLUTION(ms2_3d);
+    if (name == "MS2") return nd == 2 ? TPSA_SOLUTION(ms2_2d) : TPSA_SOLUTION(ms2_3d);
+    return nd == 2 ? TPSA_SOLUTION(het_2d) : TPSA_SOLUTION(het_3d);
 }
 #undef TPSA_SOLUTION
 
@@ -221,12 +223,21 @@ double rate(double coarse, double fine)
     return std::log(coarse / fine) / std::log(2.0);
 }
 
+// Lower bounds on the observed rates of u, r and p in one region. The defaults are those
+// required for a constant shear modulus.
+struct Bounds
+{
+    double u = 1.8, r = 1.3, p = 0.9;
+};
+
 struct Case
 {
     std::string solution;
     int nd;
     bool graded;
     std::vector<int> cells_per_side;
+    double mu_in = 1.0;  // shear modulus in the inclusion (region 1), 1 outside
+    Bounds inclusion;    // bounds in region 1 (region 0 has the default bounds)
 };
 
 std::unique_ptr<Grid> make_grid(const Case& c, int n)
@@ -238,10 +249,19 @@ std::unique_ptr<Grid> make_grid(const Case& c, int n)
     return grid;
 }
 
-// Region of each cell: the errors are measured per region. There is one region for MS1 and MS2.
-std::vector<int> regions(const Grid& grid, const Case&)
+// Region 1 is the inclusion {x_i > 1/2 for all i}, region 0 the rest. The even number of
+// cells per side puts the interface on faces, so every cell is in one region. Only HET has an
+// inclusion; for MS1 and MS2 all cells are in region 0.
+std::vector<int> regions(const Grid& grid, const Case& c)
 {
-    return std::vector<int>(grid.num_cells(), 0);
+    std::vector<int> region(grid.num_cells(), 0);
+    if (c.solution != "HET") return region;
+    for (int cell = 0; cell < grid.num_cells(); ++cell)
+    {
+        const auto& x = grid.cell_center(cell);
+        region[cell] = std::all_of(x.begin(), x.begin() + c.nd, [](double v) { return v > 0.5; });
+    }
+    return region;
 }
 
 class TpsaConvergence : public ::testing::TestWithParam<std::tuple<Case, double>>
@@ -252,20 +272,29 @@ class TpsaConvergence : public ::testing::TestWithParam<std::tuple<Case, double>
 // displacement is second order on Cartesian grids (paper, Section 6.1, Fig. 6.3). The rotation
 // is measured at 1.38-1.43 (the paper reports second order; the bound of 1.3 detects a drop
 // to first order), the pressure at 1.8 or more, for which the bound of 0.9 is kept. The same
-// bounds are required for any lambda, i.e. also in the incompressible limit.
+// bounds are required for any lambda, i.e. also in the incompressible limit, and for a shear
+// modulus that differs by 1e6 between the regions (HET), with the exception of the 3d
+// inclusion, see `inclusion_3d` below.
+//
+// In the region where u is small (the stiff inclusion, or the outside when the inclusion is
+// soft), the relative errors printed are far above 1 on the coarse grids: u there is 1e6 times
+// smaller than in the other region, and the error is dominated by what the other region
+// pollutes it with (the rate of the absolute error is still the one that is checked).
 TEST_P(TpsaConvergence, ObservedRates)
 {
     const auto& [c, lambda] = GetParam();
     const auto sol = solution(c.solution, c.nd);
     std::vector<std::array<Errors, 2>> errors;
     std::cout << "  " << c.solution << " " << c.nd << "d" << (c.graded ? " graded" : "")
-              << " lambda = " << lambda << "\n";
+              << " mu_in = " << c.mu_in << " lambda = " << lambda << "\n";
     int num_regions = 1;
     for (int n : c.cells_per_side)
     {
         const auto grid = make_grid(c, n);
         const auto region = regions(*grid, c);
-        const std::vector<double> mu(grid->num_cells(), 1.0);
+        std::vector<double> mu(grid->num_cells(), 1.0);
+        for (int cell = 0; cell < grid->num_cells(); ++cell)
+            if (region[cell] == 1) mu[cell] = c.mu_in;
         num_regions = *std::max_element(region.begin(), region.end()) + 1;
         errors.push_back(solve_and_measure(*grid, sol, mu, region, lambda));
         for (int reg = 0; reg < num_regions; ++reg)
@@ -284,9 +313,10 @@ TEST_P(TpsaConvergence, ObservedRates)
                      rp = rate(coarse.p, fine.p);
         std::cout << "    region " << reg << " rates u " << ru << " r " << rr << " p " << rp
                   << "\n";
-        EXPECT_GE(ru, 1.8) << "region " << reg;
-        EXPECT_GE(rr, 1.3) << "region " << reg;
-        EXPECT_GE(rp, 0.9) << "region " << reg;
+        const Bounds bounds = reg == 1 ? c.inclusion : Bounds{};
+        EXPECT_GE(ru, bounds.u) << "region " << reg;
+        EXPECT_GE(rr, bounds.r) << "region " << reg;
+        EXPECT_GE(rp, bounds.p) << "region " << reg;
     }
 }
 
@@ -300,6 +330,7 @@ std::string case_name(const ::testing::TestParamInfo<TpsaConvergence::ParamType>
     };
     std::string name =
         c.solution + (c.graded ? "Graded" : "Cartesian") + std::to_string(c.nd) + "d";
+    if (c.solution == "HET") name += "MuIn1e" + exponent(c.mu_in);
     return name + "Lambda1e" + exponent(lambda);
 }
 
@@ -309,6 +340,18 @@ std::string case_name(const ::testing::TestParamInfo<TpsaConvergence::ParamType>
 // earlier (two in 3d).
 #ifdef __OPTIMIZE__
 const std::vector<int> cells_2d{8, 16, 32, 64}, cells_3d{4, 8, 16};
+// HET in 2d: the rate of r in the soft inclusion (mu_in = 1e-6) is 1.25 between 32 and 64,
+// still rising, and 1.35 between 64 and 128 (1.41 between 128 and 256), so the heterogeneous
+// cases use levels up to 128. At 64-128 every rate of every 2d case is at least 0.05 above its
+// bound (smallest margin: r 1.352 against 1.3), which is the margin required of this choice.
+const std::vector<int> cells_2d_het{8, 16, 32, 64, 128};
+
+// Bounds in the 3d inclusion (an octant of 2-8 cells per side at these levels; the rates
+// still rise with refinement: r 0.38 -> 0.98 for mu_in = 1e-6 and u 1.17 -> 1.51 for
+// mu_in = 1e6 from the levels 4-8 to 8-16, as in 2d). 3d at 32 cells per side needs a faster
+// solver than sparse LU. The measured minima are u 1.49 and r 0.98, so u >= 1.4 still detects
+// first order in u; r >= 0.9 detects only a breakdown below first order.
+const Bounds inclusion_3d{1.4, 0.9, 0.9};
 #else
 const std::vector<int> cells_2d{4, 8, 16, 32}, cells_3d{2, 4, 8};
 #endif
@@ -337,5 +380,23 @@ INSTANTIATE_TEST_SUITE_P(Graded2d, TpsaConvergence,
                                                               Case{"MS2", 2, true, cells_2d}),
                                             ::testing::ValuesIn(graded_lambdas)),
                          case_name);
+
+// The heterogeneous cases miss their bounds at the levels of unoptimised builds (2d: rates of
+// r 1.08-1.23 and of u 1.72-1.79 between 16 and 32 cells per side; 3d: an inclusion of 1-4
+// cells per side), and meet them at the optimised levels, so they run in optimised builds only.
+#ifdef __OPTIMIZE__
+INSTANTIATE_TEST_SUITE_P(
+    Heterogeneous2d, TpsaConvergence,
+    ::testing::Combine(::testing::Values(Case{"HET", 2, false, cells_2d_het, 1e6},
+                                         Case{"HET", 2, false, cells_2d_het, 1e-6}),
+                       ::testing::Values(1.0, 1e4, 1e10)),
+    case_name);
+INSTANTIATE_TEST_SUITE_P(
+    Heterogeneous3d, TpsaConvergence,
+    ::testing::Combine(::testing::Values(Case{"HET", 3, false, cells_3d, 1e6, inclusion_3d},
+                                         Case{"HET", 3, false, cells_3d, 1e-6, inclusion_3d}),
+                       ::testing::Values(1.0, 1e4, 1e10)),
+    case_name);
+#endif
 
 }  // namespace
