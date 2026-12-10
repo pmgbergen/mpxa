@@ -130,29 +130,6 @@ double relative_difference(const Mat& a, const Mat& b, double scale = 0.0)
     return max_abs(a - b) / scale;
 }
 
-// Tensor-product grid with the topology of a Cartesian grid on the unit square or cube,
-// stretched by a different smooth monotone map in each direction. Its faces are
-// axis-aligned and the cell centres lie on the lines between neighbours (face-orthogonal,
-// Definition 2.3), with cells of different sizes.
-std::unique_ptr<Grid> stretched_cartesian(const std::vector<int>& n)
-{
-    const int nd = n.size();
-    auto cart = Grid::create_cartesian_grid(nd, n, std::vector<double>(nd, 1.0));
-    auto nodes = cart->nodes();
-    const double amplitude[3] = {0.15, 0.10, 0.12};
-    for (auto& node : nodes)
-        for (int d = 0; d < nd; ++d) node[d] += amplitude[d] * std::sin(M_PI * node[d]);
-    const auto& cf = cart->cell_faces();
-    const auto& fn = cart->face_nodes();
-    auto cell_faces = std::make_shared<CompressedDataStorage<int>>(
-        cf.num_rows(), cf.num_cols(), cf.row_ptr(), cf.col_idx(), cf.data(), true);
-    auto face_nodes = std::make_shared<CompressedDataStorage<int>>(
-        fn.num_rows(), fn.num_cols(), fn.row_ptr(), fn.col_idx(), fn.data(), true);
-    auto grid = std::make_unique<Grid>(nd, nodes, cell_faces, face_nodes);
-    grid->compute_geometry();
-    return grid;
-}
-
 // The same grid with the cells of every face listed in decreasing order in `cell_faces`
 // (the signs stay with their cells), and the same geometry.
 std::unique_ptr<Grid> with_reversed_cell_order(const Grid& grid)
@@ -206,8 +183,8 @@ std::vector<Source> all_sources()
             sources.push_back({name + tag, std::move(g), std::move(mu)});
         };
         add("two prisms", test_grids::build_two_prisms());
-        add("stretched 5x4", stretched_cartesian({5, 4}));
-        add("stretched 4x3x4", stretched_cartesian({4, 3, 4}));
+        add("stretched 5x4", test_grids::stretched_cartesian({5, 4}));
+        add("stretched 4x3x4", test_grids::stretched_cartesian({4, 3, 4}));
     }
     return sources;
 }
@@ -487,7 +464,7 @@ std::vector<std::unique_ptr<Grid>> face_orthogonal_grids()
     std::vector<std::unique_ptr<Grid>> grids;
     for (const std::vector<int>& n :
          std::vector<std::vector<int>>{{5, 4}, {3, 6}, {4, 3, 4}, {2, 3, 5}})
-        grids.push_back(stretched_cartesian(n));
+        grids.push_back(test_grids::stretched_cartesian(n));
     auto uniform = Grid::create_cartesian_grid(3, {3, 3, 3}, {1.0, 2.0, 0.5});
     uniform->compute_geometry();
     grids.push_back(std::move(uniform));
@@ -606,7 +583,7 @@ TEST(TpsaProperties, StressAcrossMaterialJumpIsExact)
     const double T = 1.0;
     for (const auto& n : std::vector<std::vector<int>>{{6, 3}, {5, 2, 3}})
     {
-        auto grid = stretched_cartesian(n);
+        auto grid = test_grids::stretched_cartesian(n);
         const int nd = grid->dim(), nc = grid->num_cells();
         SCOPED_TRACE("dimension " + std::to_string(nd));
         std::vector<double> mu(nc);
