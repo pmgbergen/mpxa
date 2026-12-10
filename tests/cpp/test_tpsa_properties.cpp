@@ -7,12 +7,15 @@
 #include <gtest/gtest.h>
 
 #include <Eigen/Dense>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <functional>
+#include <iostream>
 #include <random>
 
 #include "../../include/discr.h"
+#include "../../include/tpsa_detail.h"
 #include "hand_built_grids.h"
 #include "tpsa_reference.h"
 
@@ -165,7 +168,8 @@ std::vector<double> random_mu(int n, unsigned seed, bool contrast)
 }
 
 // Every grid of the reference data (PorePy geometry, 21 cases) and the grids built in C++
-// (geometry from compute_geometry), each with a constant and a contrasting shear modulus.
+// (geometry from compute_geometry; the perturbed hexahedra have non-planar faces), each
+// with a constant and a contrasting shear modulus.
 std::vector<Source> all_sources()
 {
     std::vector<Source> sources;
@@ -185,6 +189,7 @@ std::vector<Source> all_sources()
         add("two prisms", test_grids::build_two_prisms());
         add("stretched 5x4", test_grids::stretched_cartesian({5, 4}));
         add("stretched 4x3x4", test_grids::stretched_cartesian({4, 3, 4}));
+        add("perturbed hexahedra 3x3x3", test_grids::perturbed_hexahedra(3));
     }
     return sources;
 }
@@ -200,6 +205,60 @@ std::array<double, 3> embed(const std::vector<double>& v)
     return {v[0], v[1], v.size() > 2 ? v[2] : 0.0};
 }
 }  // namespace
+
+// ---------------------------------------------------------------------------
+// The perturbed hexahedral grid is a valid grid with non-planar faces
+// ---------------------------------------------------------------------------
+// Positive volumes that sum to the volume of the unit cube, positive cell-face distances,
+// closed cells (sum of the outward normals is zero), and at least one face whose nodes lie
+// away from the plane through the face centre with the face normal, so that the tests that
+// use the grid do probe non-planar faces.
+TEST(TpsaProperties, PerturbedHexahedralGridIsValidAndNonPlanar)
+{
+    const int n = 3;
+    const double h = 1.0 / n;
+    auto grid = test_grids::perturbed_hexahedra(n);
+    ASSERT_EQ(grid->num_cells(), 27);
+
+    double volume = 0;
+    for (int c = 0; c < grid->num_cells(); ++c)
+    {
+        EXPECT_GT(grid->cell_volume(c), 0) << "cell " << c;
+        volume += grid->cell_volume(c);
+    }
+    EXPECT_NEAR(volume, 1.0, 1e-14);
+
+    double largest_area = 0;
+    for (double a : grid->face_areas()) largest_area = std::max(largest_area, a);
+    for (int c = 0; c < grid->num_cells(); ++c)
+    {
+        std::array<double, 3> sum{0, 0, 0};
+        for (int f : grid->faces_of_cell(c))
+        {
+            EXPECT_GT(tpsa_detail::cell_face_distance(*grid, f, c), 0)
+                << "face " << f << " cell " << c;
+            for (int d = 0; d < 3; ++d)
+                sum[d] += grid->sign_of_face_cell(f, c) * grid->face_normal(f)[d];
+        }
+        for (int d = 0; d < 3; ++d)
+            EXPECT_LT(std::abs(sum[d]), 1e-14 * largest_area) << "cell " << c;
+    }
+
+    double deviation = 0;
+    for (int f = 0; f < grid->num_faces(); ++f)
+    {
+        const auto& N = grid->face_normal(f);
+        const auto& xf = grid->face_center(f);
+        for (int node : grid->nodes_of_face(f))
+        {
+            double dist = 0;
+            for (int d = 0; d < 3; ++d) dist += N[d] * (grid->nodes()[node][d] - xf[d]);
+            deviation = std::max(deviation, std::abs(dist) / grid->face_area(f));
+        }
+    }
+    std::cout << "largest out-of-plane deviation of a face node: " << deviation / h << " h\n";
+    EXPECT_GT(deviation, 1e-2 * h);
+}
 
 // ---------------------------------------------------------------------------
 // Two-point stencil, Definition 3.1
