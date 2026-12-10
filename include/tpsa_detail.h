@@ -28,10 +28,10 @@ inline int num_rotation_components(int nd)
 // Distance of the centre of `face` from the centre of `cell` along the face normal,
 // delta_k^i = |N_k . (x_k - x_i)| / |k| (eq. (2.1); the absolute value is equal to the
 // signed expression on grids that satisfy Definition 2.1). The normal is divided by the
-// face area |k|, not by its own length: the two are equal for planar faces, and on a
-// non-planar face the area is what the face normal N_k = |k| n_k is scaled by (this is
-// also what PorePy does). Throws std::runtime_error naming the face if the distance is
-// zero or not finite.
+// face area |k|, not by its own length: the two are equal for planar faces, which eq. (2.1)
+// assumes. A non-planar face lies outside the assumptions of the paper; the area is then
+// the convention that agrees with PorePy. Throws std::runtime_error naming the face if the distance
+// is zero or not finite.
 double cell_face_distance(const Grid& grid, int face, int cell);
 
 // Coefficients of one face. Index s runs over the cells of the face in the order given to
