@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include <Eigen/Sparse>
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <string>
@@ -83,12 +84,35 @@ struct Errors
     double u_rel, r_rel, p_rel;  // divided by the discrete L2 norm of the exact field
 };
 
-// Solves the cell system for shear modulus 1 and Lame parameter `lambda`, and returns the
-// errors with respect to the manufactured solution.
-Errors solve_and_measure(const Grid& grid, const Solution& sol, double lambda)
+// The exact displacement is evaluated at the centres of the Dirichlet faces, where tpsa() takes
+// homogeneous data. This is the one place where non-zero data would enter: it checks that the
+// manufactured displacement vanishes there (relative to its largest value at cell centres).
+void expect_homogeneous_boundary_data(const Grid& grid, const Solution& sol)
+{
+    const int nd = grid.dim();
+    std::vector<double> buf(3);
+    double largest = 0.0, on_boundary = 0.0;
+    for (int c = 0; c < grid.num_cells(); ++c)
+    {
+        sol.displacement(grid.cell_center(c).data(), buf.data());
+        for (int k = 0; k < nd; ++k) largest = std::max(largest, std::abs(buf[k]));
+    }
+    for (int f = 0; f < grid.num_faces(); ++f)
+    {
+        if (grid.cells_of_face(f).size() != 1) continue;
+        sol.displacement(grid.face_center(f).data(), buf.data());
+        for (int k = 0; k < nd; ++k) on_boundary = std::max(on_boundary, std::abs(buf[k]));
+    }
+    EXPECT_LE(on_boundary, 1e-14 * largest);
+}
+
+// Solves the cell system for the shear modulus `mu` (one value per cell) and Lame parameter
+// `lambda`, and returns the errors with respect to the manufactured solution.
+Errors solve_and_measure(const Grid& grid, const Solution& sol, const std::vector<double>& mu,
+                         double lambda)
 {
     const int nd = grid.dim(), nr = num_rotation_components(nd), nc = grid.num_cells();
-    const std::vector<double> mu(nc, 1.0);
+    expect_homogeneous_boundary_data(grid, sol);
     const auto d = tpsa(grid, mu);
 
     const SparseMat Du = divergence(grid, nd), Dr = divergence(grid, nr), Dp = divergence(grid, 1);
@@ -216,7 +240,8 @@ TEST_P(TpsaConvergence, ObservedRates)
     for (int n : c.cells_per_side)
     {
         const auto grid = make_grid(c, n);
-        errors.push_back(solve_and_measure(*grid, sol, lambda));
+        const std::vector<double> mu(grid->num_cells(), 1.0);
+        errors.push_back(solve_and_measure(*grid, sol, mu, lambda));
         const auto& e = errors.back();
         std::cout << "    n = " << n << "  e_u = " << e.u << " e_r = " << e.r << " e_p = " << e.p
                   << "  (relative " << e.u_rel << ", " << e.r_rel << ", " << e.p_rel << ")\n";
