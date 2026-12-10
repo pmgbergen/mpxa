@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "../include/discr.h"
+#include "../include/tpsa_detail.h"
 
 namespace
 {
@@ -43,6 +44,63 @@ struct TripletMatrix
 };
 }  // namespace
 
+namespace tpsa_detail
+{
+
+double cell_face_distance(const Grid& grid, int face, int cell)
+{
+    const auto& normal = grid.face_normal(face);
+    const auto& face_center = grid.face_center(face);
+    const auto& cell_center = grid.cell_center(cell);
+    double normal_norm_squared = 0, projection = 0;
+    for (int d = 0; d < grid.dim(); ++d)
+    {
+        normal_norm_squared += normal[d] * normal[d];
+        projection += normal[d] * (face_center[d] - cell_center[d]);
+    }
+    return std::abs(projection) / std::sqrt(normal_norm_squared);
+}
+
+FaceCoefficients face_coefficients(double area, std::span<const double> mu,
+                                   std::span<const double> delta)
+{
+    FaceCoefficients c{0, {0, 0}, {1, 1}, 0};
+    if (mu.size() == 1)
+    {
+        c.transmissibility = 2 * area * mu[0] / delta[0];
+        return c;
+    }
+    const double w0 = mu[0] / delta[0], w1 = mu[1] / delta[1];
+    const double w_sum = w0 + w1;
+    c.transmissibility = 2 * area / (delta[0] / mu[0] + delta[1] / mu[1]);
+    c.xi = {w0 / w_sum, w1 / w_sum};
+    c.xi_tilde = {w1 / w_sum, w0 / w_sum};
+    c.delta_mu = 1 / (2 * w_sum);
+    return c;
+}
+
+RotationBlocks rotation_blocks(int nd, std::span<const double> normal)
+{
+    RotationBlocks blocks{};
+    if (nd == 3)
+    {
+        const std::array<double, 9> R{0,          -normal[2], normal[1], normal[2], 0,
+                                      -normal[0], -normal[1], normal[0], 0};
+        blocks.stress_rotation = R;
+        blocks.rotation_displacement = R;
+    }
+    else
+    {
+        blocks.stress_rotation[0] = normal[1];
+        blocks.stress_rotation[1] = -normal[0];
+        blocks.rotation_displacement[0] = -normal[1];
+        blocks.rotation_displacement[1] = normal[0];
+    }
+    return blocks;
+}
+
+}  // namespace tpsa_detail
+
 TpsaDiscretization tpsa(const Grid& grid, std::span<const double> mu)
 {
     const int nd = grid.dim();
@@ -66,48 +124,18 @@ TpsaDiscretization tpsa(const Grid& grid, std::span<const double> mu)
         const auto& normal = grid.face_normal(f);
         const double area = grid.face_area(f);
 
-        // Normal distance of the face centre from the cell centre (2.1).
-        double nn = 0;
-        for (int d = 0; d < nd; ++d) nn += normal[d] * normal[d];
-        nn = std::sqrt(nn);
-        double delta[2];
+        double mu_cells[2], delta[2];
         for (int s = 0; s < n_side; ++s)
         {
-            double dot = 0;
-            for (int d = 0; d < nd; ++d)
-                dot += normal[d] * (grid.face_center(f)[d] - grid.cell_center(cells[s])[d]);
-            delta[s] = std::abs(dot) / nn;
+            mu_cells[s] = mu[cells[s]];
+            delta[s] = tpsa_detail::cell_face_distance(grid, f, cells[s]);
         }
-
-        // Face coefficients, t = 2|face| mu_bar / delta, Xi (weight of u),
-        // Xi_tilde (weight of r and p), delta_mu.
-        double t, xi[2] = {0, 0}, xi_t[2] = {1, 1}, delta_mu = 0;
-        if (n_side == 2)
-        {
-            const double w0 = mu[cells[0]] / delta[0], w1 = mu[cells[1]] / delta[1];
-            t = 2 * area / (delta[0] / mu[cells[0]] + delta[1] / mu[cells[1]]);
-            xi[0] = w0 / (w0 + w1);
-            xi[1] = w1 / (w0 + w1);
-            xi_t[0] = w1 / (w0 + w1);
-            xi_t[1] = w0 / (w0 + w1);
-            delta_mu = 1.0 / (2 * (w0 + w1));
-        }
-        else
-        {
-            t = 2 * area * mu[cells[0]] / delta[0];
-        }
-
-        // Rotation operators: 3d R v = N x v; 2d Rhat (column of sigma), Rbar (row of tau).
-        double R[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
-        if (nd == 3)
-        {
-            R[0][1] = -normal[2];
-            R[0][2] = normal[1];
-            R[1][0] = normal[2];
-            R[1][2] = -normal[0];
-            R[2][0] = -normal[1];
-            R[2][1] = normal[0];
-        }
+        const auto coef = tpsa_detail::face_coefficients(area, {mu_cells, size_t(n_side)},
+                                                         {delta, size_t(n_side)});
+        const double t = coef.transmissibility, delta_mu = coef.delta_mu;
+        const auto& xi = coef.xi;
+        const auto& xi_t = coef.xi_tilde;
+        const auto rot = tpsa_detail::rotation_blocks(nd, normal);
 
         for (int s = 0; s < n_side; ++s)
         {
@@ -119,25 +147,14 @@ TpsaDiscretization tpsa(const Grid& grid, std::span<const double> mu)
                 stress_p.entries.push_back({nd * f + a, c, normal[a] * xi_t[s]});
                 mass_disp.entries.push_back({f, nd * c + a, normal[a] * xi[s]});
             }
-            if (nd == 3)
-            {
-                for (int a = 0; a < 3; ++a)
-                    for (int b = 0; b < 3; ++b)
-                    {
-                        stress_rot.entries.push_back({3 * f + a, 3 * c + b, -R[a][b] * xi_t[s]});
-                        rot_disp.entries.push_back({3 * f + a, 3 * c + b, -R[a][b] * xi[s]});
-                    }
-            }
-            else
-            {
-                const double rhat[2] = {normal[1], -normal[0]};
-                const double rbar[2] = {-normal[1], normal[0]};
-                for (int a = 0; a < 2; ++a)
-                {
-                    stress_rot.entries.push_back({2 * f + a, c, -rhat[a] * xi_t[s]});
-                    rot_disp.entries.push_back({f, 2 * c + a, -rbar[a] * xi[s]});
-                }
-            }
+            for (int a = 0; a < nd; ++a)
+                for (int b = 0; b < nr; ++b)
+                    stress_rot.entries.push_back(
+                        {nd * f + a, nr * c + b, -rot.stress_rotation[a * nr + b] * xi_t[s]});
+            for (int a = 0; a < nr; ++a)
+                for (int b = 0; b < nd; ++b)
+                    rot_disp.entries.push_back(
+                        {nr * f + a, nd * c + b, -rot.rotation_displacement[a * nd + b] * xi[s]});
             mass_p.entries.push_back({f, c, -area * delta_mu * sign});
         }
     }
