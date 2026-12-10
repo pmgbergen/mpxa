@@ -117,4 +117,34 @@ inline std::unique_ptr<Grid> stretched_cartesian(const std::vector<int>& n)
     return with_moved_nodes(*cart, std::move(nodes));
 }
 
+// Hexahedral grid on the unit cube with n cells per direction whose interior nodes are
+// moved by a smooth field, so that the internal faces are non-planar quadrilaterals:
+//   x_d += a h sin(2 pi (c_d1 x_1 + c_d2 x_2 + c_d3 x_3) + phi_d),  h = 1 / n, a = 0.2,
+// with fixed constants c, phi that are not symmetric in the coordinates. Nodes with a
+// coordinate equal to 0 or 1 stay, so the boundary is the unit cube. The field is a
+// formula, not random numbers, so the grid is the same on every platform.
+inline std::unique_ptr<Grid> perturbed_hexahedra(int n)
+{
+    auto cart = Grid::create_cartesian_grid(3, {n, n, n}, {1.0, 1.0, 1.0});
+    const double h = 1.0 / n;
+    const double amplitude = 0.2;
+    const double c[3][3] = {{1.0, 2.0, 1.0}, {2.0, 1.0, 3.0}, {1.0, 3.0, 2.0}};
+    const double phi[3] = {0.3, 1.1, 2.0};
+    auto nodes = cart->nodes();
+    const double tol = 1e-12;
+    for (auto& node : nodes)
+    {
+        bool interior = true;
+        for (int d = 0; d < 3; ++d) interior = interior && node[d] > tol && node[d] < 1.0 - tol;
+        if (!interior) continue;
+        const Vec x = node;
+        for (int d = 0; d < 3; ++d)
+        {
+            const double arg = c[d][0] * x[0] + c[d][1] * x[1] + c[d][2] * x[2];
+            node[d] += amplitude * h * std::sin(2.0 * M_PI * arg + phi[d]);
+        }
+    }
+    return with_moved_nodes(*cart, std::move(nodes));
+}
+
 }  // namespace test_grids
