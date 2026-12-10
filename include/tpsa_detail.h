@@ -11,6 +11,7 @@
 
 #include <array>
 #include <span>
+#include <vector>
 
 #include "discr.h"
 #include "grid.h"
@@ -26,7 +27,8 @@ inline int num_rotation_components(int nd)
 
 // Distance of the centre of `face` from the centre of `cell` along the face normal,
 // delta_k^i = |N_k . (x_k - x_i)| / |N_k| (eq. (2.1); the absolute value is equal to the
-// signed expression on grids that satisfy Definition 2.1).
+// signed expression on grids that satisfy Definition 2.1). Throws std::runtime_error
+// naming the face if the distance is zero or not finite.
 double cell_face_distance(const Grid& grid, int face, int cell);
 
 // Coefficients of one face. Index s runs over the cells of the face in the order given to
@@ -61,6 +63,43 @@ struct RotationBlocks
     std::array<double, 9> rotation_displacement;  // nr x nd, couples displacement to rotation
 };
 RotationBlocks rotation_blocks(int nd, std::span<const double> normal);
+
+// Compressed sparse row structure of one face matrix, built from the topology only.
+struct CsrPattern
+{
+    std::vector<int> row_ptr;
+    std::vector<int> col_idx;
+};
+
+// How a face matrix couples the rows of a face to the cells of that face. Row
+// rows_per_face * f + a of face f holds, for each cell c of the face in increasing
+// order, entries_per_cell consecutive columns, with column
+//   cols_per_cell * c + b            for b in [0, entries_per_cell), or
+//   cols_per_cell * c + a            if `diagonal` (one entry per cell, same component).
+// Only internal faces (two cells) have entries if `internal_only`; otherwise every face
+// has them. With entries_per_cell = 0 the matrix is empty.
+struct BlockLayout
+{
+    int rows_per_face;
+    int cols_per_cell;
+    int entries_per_cell;
+    bool diagonal;
+    bool internal_only;
+};
+
+// Builds the CSR structure of a face matrix with the given layout. The structure depends
+// on topology and layout only, not on geometry or material. Throws std::overflow_error if
+// a dimension or the number of entries does not fit in an int, and std::invalid_argument
+// if a face has more than two cells.
+CsrPattern build_pattern(const Grid& grid, const BlockLayout& layout);
+
+// Position in the value array of the entry of row `rows_per_face * f + a` for the cell with
+// rank `rank` (0 or 1) among the sorted cells of the face, component b.
+inline int entry_position(const CsrPattern& pattern, const BlockLayout& layout, int face, int a,
+                          int rank, int b)
+{
+    return pattern.row_ptr[layout.rows_per_face * face + a] + rank * layout.entries_per_cell + b;
+}
 
 }  // namespace tpsa_detail
 

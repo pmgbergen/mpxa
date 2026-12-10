@@ -357,3 +357,87 @@ TEST(TpsaDetail, CellFaceDistanceOnRotatedFace)
     // |N . (x_f - x_c)| / |N| = (0.6 + 0.8) = 1.4.
     EXPECT_NEAR(tpsa_detail::cell_face_distance(*grid, 0, 0), 1.4, 1e-15);
 }
+
+TEST(TpsaDetail, BuildPatternOnTwoByTwoGrid)
+{
+    auto grid = cartesian(2, {2, 2});
+    ASSERT_EQ(grid->num_faces(), 12);
+    // Faces between cells 0 and 1, and a boundary face of cell 0.
+    int internal = -1, boundary = -1;
+    for (int f = 0; f < grid->num_faces(); ++f)
+    {
+        const auto cells = grid->cells_of_face(f);
+        if (cells.size() == 2 && std::min(cells[0], cells[1]) == 0 &&
+            std::max(cells[0], cells[1]) == 1)
+            internal = f;
+        if (cells.size() == 1 && cells[0] == 0) boundary = f;
+    }
+    ASSERT_GE(internal, 0);
+    ASSERT_GE(boundary, 0);
+    auto row = [](const tpsa_detail::CsrPattern& p, int r)
+    {
+        return std::vector<int>(p.col_idx.begin() + p.row_ptr[r],
+                                p.col_idx.begin() + p.row_ptr[r + 1]);
+    };
+
+    // stress: one entry per cell and component; row 2 f + a holds columns 2 c + a.
+    const auto stress = tpsa_detail::build_pattern(*grid, {2, 2, 1, true, false});
+    EXPECT_EQ(row(stress, 2 * internal + 1), (std::vector<int>{1, 3}));
+    EXPECT_EQ(row(stress, 2 * boundary), (std::vector<int>{0}));
+    EXPECT_EQ(stress.col_idx.size(), size_t(2 * (4 * 2 + 8 * 1)));
+
+    // rotation_displacement (nr = 1): nd entries per cell, internal faces only.
+    const auto rdisp = tpsa_detail::build_pattern(*grid, {1, 2, 2, false, true});
+    EXPECT_EQ(row(rdisp, internal), (std::vector<int>{0, 1, 2, 3}));
+    EXPECT_TRUE(row(rdisp, boundary).empty());
+    EXPECT_EQ(rdisp.col_idx.size(), size_t(4 * 4));
+
+    // stress_total_pressure: one column per cell, all faces.
+    const auto sp = tpsa_detail::build_pattern(*grid, {2, 1, 1, false, false});
+    EXPECT_EQ(row(sp, 2 * internal), (std::vector<int>{0, 1}));
+    EXPECT_EQ(row(sp, 2 * boundary + 1), (std::vector<int>{0}));
+
+    // An empty matrix still has its shape.
+    const auto empty = tpsa_detail::build_pattern(*grid, {1, 1, 0, false, true});
+    EXPECT_TRUE(empty.col_idx.empty());
+    EXPECT_EQ(empty.row_ptr.size(), size_t(grid->num_faces() + 1));
+}
+
+TEST(TpsaDetail, PatternIsSortedAndIndependentOfMaterial)
+{
+    auto grid = cartesian(3, {2, 2, 2});
+    const auto a = tpsa(*grid, std::vector<double>(8, 1.0));
+    std::vector<double> mu{1, 5, 2, 9, 3, 7, 4, 1e3};
+    const auto b = tpsa(*grid, mu);
+    EXPECT_EQ(a.stress->col_idx(), b.stress->col_idx());
+    EXPECT_EQ(a.rotation_displacement->row_ptr(), b.rotation_displacement->row_ptr());
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+TEST(Tpsa, RejectsInvalidInput)
+{
+    auto grid = cartesian(2, {2, 2});
+    EXPECT_THROW(tpsa(*grid, std::vector<double>(3, 1.0)), std::invalid_argument);
+    EXPECT_THROW(tpsa(*grid, std::vector<double>(5, 1.0)), std::invalid_argument);
+    for (double bad : {0.0, -1.0, std::nan(""), HUGE_VAL})
+    {
+        std::vector<double> mu(4, 1.0);
+        mu[2] = bad;
+        EXPECT_THROW(tpsa(*grid, mu), std::invalid_argument) << "mu = " << bad;
+    }
+    auto line = Grid::create_cartesian_grid(1, {3}, {1.0});
+    line->compute_geometry();
+    EXPECT_THROW(tpsa(*line, std::vector<double>(3, 1.0)), std::invalid_argument);
+}
+
+TEST(Tpsa, ThrowsForZeroCellFaceDistance)
+{
+    auto grid = cartesian(2, {2, 1});
+    auto cell_centers = grid->cell_centers();
+    const int f = grid->faces_of_cell(0)[0];
+    cell_centers[0] = grid->face_center(f);  // cell centre on one of its faces
+    grid->set_cell_centers(cell_centers);
+    EXPECT_THROW(tpsa(*grid, std::vector<double>(2, 1.0)), std::runtime_error);
+}
