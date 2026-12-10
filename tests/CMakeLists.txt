@@ -9,3 +9,7 @@ target_link_libraries(${TEST_EXECUTABLE} PRIVATE ${GTEST_LIBRARIES}  ${LIBRARY_N
 
 # Discover and register individual Google Test cases with CTest
 gtest_discover_tests(${TEST_EXECUTABLE})
+
+# Directory of the committed reference data, independent of the build directory.
+target_compile_definitions(${TEST_EXECUTABLE} PRIVATE
+    MPXA_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/cpp/data")
