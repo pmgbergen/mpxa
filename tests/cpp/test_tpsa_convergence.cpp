@@ -1,16 +1,19 @@
 // Convergence of TPSA for manufactured solutions of the elasticity problem (1.14), (1.15) of
-// Nordbotten and Keilegavlen, CAMWA 197 (2025), see tpsa_manufactured.h. The cell system (3.9)
+// Nordbotten and Keilegavlen, CAMWA 197 (2025), see tpsa_manufactured.h, with a shear modulus
+// of 1. The cell system (3.9)
 //   div sigma = |w| f^u,  div tau - |w| mu^-1 r = |w| f^r,  div ups - |w| lambda^-1 p = |w| f^p
 // is assembled from the face matrices of tpsa(), with the sources evaluated at the cell
 // centres (midpoint rule), and solved with a sparse direct solver. The discrete L2 errors of
 // u, r and p at the cell centres,
 //   e_X = (sum_i |w_i| |X_h,i - X(x_i)|^2)^(1/2),
-// are compared on successively refined grids. Rates do not depend on a scaling of the error,
-// so absolute errors are used (the exact p of MS1 is zero).
+// are compared on successively refined grids. Rates
+// do not depend on a scaling of the error, so absolute errors are used for them (the exact p
+// of MS1 is zero); relative errors are printed.
 #include <gtest/gtest.h>
 
 #include <Eigen/Sparse>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <string>
@@ -59,25 +62,30 @@ SparseMat divergence(const Grid& grid, int m)
 using Field = void (*)(const double*, double*);
 
 // The manufactured solution of one problem and dimension.
+// `displacement` is u times mu, and the forces and `div_displacement` are the mu-free parts
+// of tpsa_manufactured.h: for a shear modulus mu, u = displacement / mu, f^r = force_rotation / mu
+// and f^p = div_displacement / mu - p / lambda (mu = 1 for MS1 and MS2).
 struct Solution
 {
-    Field displacement, rotation, pressure, force_displacement, force_rotation;
+    Field displacement, rotation, pressure, force_displacement, force_rotation, div_displacement;
 };
+
+#define TPSA_SOLUTION(tag)                                                            \
+    Solution                                                                          \
+    {                                                                                 \
+        tag##_displacement, tag##_rotation, tag##_pressure, tag##_force_displacement, \
+            tag##_force_rotation, tag##_div_displacement                              \
+    }
 
 Solution solution(const std::string& name, int nd)
 {
     using namespace tpsa_manufactured;
-    if (name == "MS1")
-        return nd == 2 ? Solution{ms1_2d_displacement, ms1_2d_rotation, ms1_2d_pressure,
-                                  ms1_2d_force_displacement, ms1_2d_force_rotation}
-                       : Solution{ms1_3d_displacement, ms1_3d_rotation, ms1_3d_pressure,
-                                  ms1_3d_force_displacement, ms1_3d_force_rotation};
-    return nd == 2 ? Solution{ms2_2d_displacement, ms2_2d_rotation, ms2_2d_pressure,
-                              ms2_2d_force_displacement, ms2_2d_force_rotation}
-                   : Solution{ms2_3d_displacement, ms2_3d_rotation, ms2_3d_pressure,
-                              ms2_3d_force_displacement, ms2_3d_force_rotation};
+    if (name == "MS1") return nd == 2 ? TPSA_SOLUTION(ms1_2d) : TPSA_SOLUTION(ms1_3d);
+    return nd == 2 ? TPSA_SOLUTION(ms2_2d) : TPSA_SOLUTION(ms2_3d);
 }
+#undef TPSA_SOLUTION
 
+// Errors in one region (all cells for MS1 and MS2).
 struct Errors
 {
     double u, r, p;              // absolute discrete L2 errors
@@ -107,9 +115,11 @@ void expect_homogeneous_boundary_data(const Grid& grid, const Solution& sol)
 }
 
 // Solves the cell system for the shear modulus `mu` (one value per cell) and Lame parameter
-// `lambda`, and returns the errors with respect to the manufactured solution.
-Errors solve_and_measure(const Grid& grid, const Solution& sol, const std::vector<double>& mu,
-                         double lambda)
+// `lambda`, and returns the errors with respect to the manufactured solution in the cells with
+// `region[c] == 0` and `region[c] == 1`.
+std::array<Errors, 2> solve_and_measure(const Grid& grid, const Solution& sol,
+                                        const std::vector<double>& mu,
+                                        const std::vector<int>& region, double lambda)
 {
     const int nd = grid.dim(), nr = num_rotation_components(nd), nc = grid.num_cells();
     expect_homogeneous_boundary_data(grid, sol);
@@ -161,13 +171,15 @@ Errors solve_and_measure(const Grid& grid, const Solution& sol, const std::vecto
         sol.force_displacement(x, buf.data());
         for (int k = 0; k < nd; ++k) rhs(ou + nd * c + k) = vol * buf[k];
         sol.force_rotation(x, buf.data());
-        for (int k = 0; k < nr; ++k) force_r(nr * c + k) = vol * buf[k];
-        // f^p = div u - p / lambda, and div u = 0 for both manufactured displacements.
+        for (int k = 0; k < nr; ++k) force_r(nr * c + k) = vol * buf[k] / mu[c];
+        // f^p = div u - p / lambda, with div u = div g / mu.
         sol.pressure(x, buf.data());
-        rhs(op + c) = -vol * buf[0] / lambda;
         exact_p(c) = buf[0];
+        const double p = buf[0];
+        sol.div_displacement(x, buf.data());
+        rhs(op + c) = vol * (buf[0] / mu[c] - p / lambda);
         sol.displacement(x, buf.data());
-        for (int k = 0; k < nd; ++k) exact_u(nd * c + k) = buf[k];
+        for (int k = 0; k < nd; ++k) exact_u(nd * c + k) = buf[k] / mu[c];
         sol.rotation(x, buf.data());
         for (int k = 0; k < nr; ++k) exact_r(nr * c + k) = buf[k];
     }
@@ -181,22 +193,27 @@ Errors solve_and_measure(const Grid& grid, const Solution& sol, const std::vecto
     const Vec u_h = z.head(nd * nc), p_h = z.tail(nc);
     const Vec r_h = M * (ru * u_h - force_r);
 
-    auto norm = [&](const Vec& v, int m)
+    auto norm = [&](const Vec& v, int m, int reg)
     {
         double s = 0.0;
         for (int c = 0; c < nc; ++c)
-            for (int k = 0; k < m; ++k) s += grid.cell_volume(c) * std::pow(v(m * c + k), 2);
+            if (region[c] == reg)
+                for (int k = 0; k < m; ++k) s += grid.cell_volume(c) * std::pow(v(m * c + k), 2);
         return std::sqrt(s);
     };
     auto relative = [](double error, double scale) { return scale > 0 ? error / scale : 0.0; };
-    Errors e;
-    e.u = norm(u_h - exact_u, nd);
-    e.r = norm(r_h - exact_r, nr);
-    e.p = norm(p_h - exact_p, 1);
-    e.u_rel = relative(e.u, norm(exact_u, nd));
-    e.r_rel = relative(e.r, norm(exact_r, nr));
-    e.p_rel = relative(e.p, norm(exact_p, 1));
-    return e;
+    std::array<Errors, 2> out;
+    for (int reg = 0; reg < 2; ++reg)
+    {
+        Errors& e = out[reg];
+        e.u = norm(u_h - exact_u, nd, reg);
+        e.r = norm(r_h - exact_r, nr, reg);
+        e.p = norm(p_h - exact_p, 1, reg);
+        e.u_rel = relative(e.u, norm(exact_u, nd, reg));
+        e.r_rel = relative(e.r, norm(exact_r, nr, reg));
+        e.p_rel = relative(e.p, norm(exact_p, 1, reg));
+    }
+    return out;
 }
 
 double rate(double coarse, double fine)
@@ -221,46 +238,69 @@ std::unique_ptr<Grid> make_grid(const Case& c, int n)
     return grid;
 }
 
+// Region of each cell: the errors are measured per region. There is one region for MS1 and MS2.
+std::vector<int> regions(const Grid& grid, const Case&)
+{
+    return std::vector<int>(grid.num_cells(), 0);
+}
+
 class TpsaConvergence : public ::testing::TestWithParam<std::tuple<Case, double>>
 {
 };
 
-// Observed rates between the two finest grids. The displacement is second order on
-// Cartesian grids (paper, Section 6.1, Fig. 6.3). The rotation is measured at 1.38-1.43 (the
-// paper reports second order; the bound of 1.3 detects a drop to first order), the pressure
-// at 1.8 or more, for which the bound of 0.9 is kept. The same bounds are required for any
-// lambda, i.e. also in the incompressible limit.
+// Observed rates between the two finest grids, in every region of the problem. The
+// displacement is second order on Cartesian grids (paper, Section 6.1, Fig. 6.3). The rotation
+// is measured at 1.38-1.43 (the paper reports second order; the bound of 1.3 detects a drop
+// to first order), the pressure at 1.8 or more, for which the bound of 0.9 is kept. The same
+// bounds are required for any lambda, i.e. also in the incompressible limit.
 TEST_P(TpsaConvergence, ObservedRates)
 {
     const auto& [c, lambda] = GetParam();
     const auto sol = solution(c.solution, c.nd);
-    std::vector<Errors> errors;
+    std::vector<std::array<Errors, 2>> errors;
     std::cout << "  " << c.solution << " " << c.nd << "d" << (c.graded ? " graded" : "")
               << " lambda = " << lambda << "\n";
+    int num_regions = 1;
     for (int n : c.cells_per_side)
     {
         const auto grid = make_grid(c, n);
+        const auto region = regions(*grid, c);
         const std::vector<double> mu(grid->num_cells(), 1.0);
-        errors.push_back(solve_and_measure(*grid, sol, mu, lambda));
-        const auto& e = errors.back();
-        std::cout << "    n = " << n << "  e_u = " << e.u << " e_r = " << e.r << " e_p = " << e.p
-                  << "  (relative " << e.u_rel << ", " << e.r_rel << ", " << e.p_rel << ")\n";
+        num_regions = *std::max_element(region.begin(), region.end()) + 1;
+        errors.push_back(solve_and_measure(*grid, sol, mu, region, lambda));
+        for (int reg = 0; reg < num_regions; ++reg)
+        {
+            const auto& e = errors.back()[reg];
+            std::cout << "    n = " << n << " region " << reg << "  e_u = " << e.u
+                      << " e_r = " << e.r << " e_p = " << e.p << "  (relative " << e.u_rel << ", "
+                      << e.r_rel << ", " << e.p_rel << ")\n";
+        }
     }
-    const auto& coarse = errors[errors.size() - 2];
-    const auto& fine = errors.back();
-    const double ru = rate(coarse.u, fine.u), rr = rate(coarse.r, fine.r),
-                 rp = rate(coarse.p, fine.p);
-    std::cout << "    rates u " << ru << " r " << rr << " p " << rp << "\n";
-    EXPECT_GE(ru, 1.8);
-    EXPECT_GE(rr, 1.3);
-    EXPECT_GE(rp, 0.9);
+    for (int reg = 0; reg < num_regions; ++reg)
+    {
+        const auto& coarse = errors[errors.size() - 2][reg];
+        const auto& fine = errors.back()[reg];
+        const double ru = rate(coarse.u, fine.u), rr = rate(coarse.r, fine.r),
+                     rp = rate(coarse.p, fine.p);
+        std::cout << "    region " << reg << " rates u " << ru << " r " << rr << " p " << rp
+                  << "\n";
+        EXPECT_GE(ru, 1.8) << "region " << reg;
+        EXPECT_GE(rr, 1.3) << "region " << reg;
+        EXPECT_GE(rp, 0.9) << "region " << reg;
+    }
 }
 
 std::string case_name(const ::testing::TestParamInfo<TpsaConvergence::ParamType>& info)
 {
     const auto& [c, lambda] = info.param;
-    return c.solution + (c.graded ? "Graded" : "Cartesian") + std::to_string(c.nd) + "dLambda1e" +
-           std::to_string(static_cast<int>(std::lround(std::log10(lambda))));
+    auto exponent = [](double v)
+    {
+        return std::string(v < 1 ? "m" : "") +
+               std::to_string(std::abs(static_cast<int>(std::lround(std::log10(v)))));
+    };
+    std::string name =
+        c.solution + (c.graded ? "Graded" : "Cartesian") + std::to_string(c.nd) + "d";
+    return name + "Lambda1e" + exponent(lambda);
 }
 
 // Cells per side of the refinement levels. The finest levels dominate the run time (a sparse

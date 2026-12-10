@@ -3,7 +3,7 @@
 // with mu = 1, on the unit square (nd = 2) and cube (nd = 3). See the script for the
 // definitions of MS1 (p = 0) and MS2 (p != 0) and of the right-hand sides. In every
 // function x holds the nd coordinates and `out` receives the nd (u, f^u) or nr (r, f^r)
-// components, or one (p).
+// components, or one (p, div u).
 #pragma once
 
 #include <cmath>
@@ -33,6 +33,10 @@ inline void ms1_2d_force_rotation(const double* x, double* out)
 {
     out[0] = 100*std::pow(x[0], 2)*std::sin(M_PI*x[1]) - 100*x[0]*std::sin(M_PI*x[1]) - 8*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[0]), 2)*std::pow(std::sin(M_PI*x[1]), 2) + 2*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[0]), 2) + 2*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[1]), 2);
 }
+inline void ms1_2d_div_displacement(const double* x, double* out)
+{
+    out[0] = 0;
+}
 
 inline void ms2_2d_displacement(const double* x, double* out)
 {
@@ -55,6 +59,10 @@ inline void ms2_2d_force_displacement(const double* x, double* out)
 inline void ms2_2d_force_rotation(const double* x, double* out)
 {
     out[0] = 100*std::pow(x[0], 2)*std::sin(M_PI*x[1]) - 100*x[0]*std::sin(M_PI*x[1]) - 8*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[0]), 2)*std::pow(std::sin(M_PI*x[1]), 2) + 2*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[0]), 2) + 2*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[1]), 2);
+}
+inline void ms2_2d_div_displacement(const double* x, double* out)
+{
+    out[0] = 0;
 }
 
 inline void ms1_3d_displacement(const double* x, double* out)
@@ -85,6 +93,10 @@ inline void ms1_3d_force_rotation(const double* x, double* out)
     out[1] = 100*std::pow(x[1], 2)*std::sin(M_PI*x[0])*std::sin(M_PI*x[2]) - 100*x[1]*std::sin(M_PI*x[0])*std::sin(M_PI*x[2]) - 8*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[0]), 2)*std::pow(std::sin(M_PI*x[1]), 2)*std::pow(std::sin(M_PI*x[2]), 2) + 2*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[0]), 2)*std::pow(std::sin(M_PI*x[1]), 2) - 4*std::pow(M_PI, 2)*std::sin(M_PI*x[0])*std::sin(M_PI*x[1])*std::sin(M_PI*x[2])*std::sin(M_PI*(x[0] + x[2]))*std::cos(M_PI*x[1]) + 2*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[1]), 2)*std::pow(std::sin(M_PI*x[2]), 2);
     out[2] = 100*std::pow(x[2], 2)*std::sin(M_PI*x[0])*std::sin(M_PI*x[1]) - 100*x[2]*std::sin(M_PI*x[0])*std::sin(M_PI*x[1]) - 8*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[0]), 2)*std::pow(std::sin(M_PI*x[1]), 2)*std::pow(std::sin(M_PI*x[2]), 2) + 2*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[0]), 2)*std::pow(std::sin(M_PI*x[2]), 2) - 4*std::pow(M_PI, 2)*std::sin(M_PI*x[0])*std::sin(M_PI*x[1])*std::sin(M_PI*x[2])*std::sin(M_PI*(x[0] + x[1]))*std::cos(M_PI*x[2]) + 2*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[1]), 2)*std::pow(std::sin(M_PI*x[2]), 2);
 }
+inline void ms1_3d_div_displacement(const double* x, double* out)
+{
+    out[0] = 0;
+}
 
 inline void ms2_3d_displacement(const double* x, double* out)
 {
@@ -113,6 +125,10 @@ inline void ms2_3d_force_rotation(const double* x, double* out)
     out[0] = 100*std::pow(x[0], 2)*std::sin(M_PI*x[1])*std::sin(M_PI*x[2]) - 100*x[0]*std::sin(M_PI*x[1])*std::sin(M_PI*x[2]) - 8*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[0]), 2)*std::pow(std::sin(M_PI*x[1]), 2)*std::pow(std::sin(M_PI*x[2]), 2) + 2*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[0]), 2)*std::pow(std::sin(M_PI*x[1]), 2) + 2*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[0]), 2)*std::pow(std::sin(M_PI*x[2]), 2) - 4*std::pow(M_PI, 2)*std::sin(M_PI*x[0])*std::sin(M_PI*x[1])*std::sin(M_PI*x[2])*std::sin(M_PI*(x[1] + x[2]))*std::cos(M_PI*x[0]);
     out[1] = 100*std::pow(x[1], 2)*std::sin(M_PI*x[0])*std::sin(M_PI*x[2]) - 100*x[1]*std::sin(M_PI*x[0])*std::sin(M_PI*x[2]) - 8*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[0]), 2)*std::pow(std::sin(M_PI*x[1]), 2)*std::pow(std::sin(M_PI*x[2]), 2) + 2*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[0]), 2)*std::pow(std::sin(M_PI*x[1]), 2) - 4*std::pow(M_PI, 2)*std::sin(M_PI*x[0])*std::sin(M_PI*x[1])*std::sin(M_PI*x[2])*std::sin(M_PI*(x[0] + x[2]))*std::cos(M_PI*x[1]) + 2*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[1]), 2)*std::pow(std::sin(M_PI*x[2]), 2);
     out[2] = 100*std::pow(x[2], 2)*std::sin(M_PI*x[0])*std::sin(M_PI*x[1]) - 100*x[2]*std::sin(M_PI*x[0])*std::sin(M_PI*x[1]) - 8*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[0]), 2)*std::pow(std::sin(M_PI*x[1]), 2)*std::pow(std::sin(M_PI*x[2]), 2) + 2*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[0]), 2)*std::pow(std::sin(M_PI*x[2]), 2) - 4*std::pow(M_PI, 2)*std::sin(M_PI*x[0])*std::sin(M_PI*x[1])*std::sin(M_PI*x[2])*std::sin(M_PI*(x[0] + x[1]))*std::cos(M_PI*x[2]) + 2*std::pow(M_PI, 2)*std::pow(std::sin(M_PI*x[1]), 2)*std::pow(std::sin(M_PI*x[2]), 2);
+}
+inline void ms2_3d_div_displacement(const double* x, double* out)
+{
+    out[0] = 0;
 }
 
 // clang-format on
