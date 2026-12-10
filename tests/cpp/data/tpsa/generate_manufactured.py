@@ -8,6 +8,8 @@ Solutions (zero displacement on the boundary of the unit square or cube):
   MS2: u and r of MS1, p = prod_i cos(pi x_i).
 Both displacements are divergence free, so the source of the solid mass equation is
 f^p = -p / lambda; the script checks div u = 0.
+The functions emitted per solution are displacement, rotation, pressure, force_displacement,
+force_rotation and div_displacement (= div u, so that f^p = div_displacement - p / lambda).
 
 The right-hand sides are
   f^u = div(2 mu grad u + S* r + p I),  f^r = div(S* u) - r / mu,
@@ -29,7 +31,9 @@ def levi_civita(i, j, k):
     return sp.LeviCivita(i, j, k)
 
 
-def solution(nd, with_pressure):
+def solution(nd, kind):
+    """Returns (x, u, r, p) of MS1 or MS2."""
+    with_pressure = kind != "ms1"
     x = sp.symbols(f"x0:{nd}")
     if nd == 2:
         psi = sp.sin(PI * x[0]) ** 2 * sp.sin(PI * x[1]) ** 2
@@ -90,7 +94,11 @@ def forces(nd, x, u, r, p):
     f_r = div_tau - r
     div_u = sum(sp.diff(u[i], x[i]) for i in range(nd))
     assert sp.simplify(div_u) == 0
-    return [sp.simplify(e) for e in f_u], [sp.simplify(e) for e in f_r]
+    return (
+        [sp.simplify(e) for e in f_u],
+        [sp.simplify(e) for e in f_r],
+        sp.simplify(div_u),
+    )
 
 
 def emit(name, nd, components):
@@ -108,7 +116,7 @@ def main(path):
         "// with mu = 1, on the unit square (nd = 2) and cube (nd = 3). See the script for the",
         "// definitions of MS1 (p = 0) and MS2 (p != 0) and of the right-hand sides. In every",
         "// function x holds the nd coordinates and `out` receives the nd (u, f^u) or nr (r, f^r)",
-        "// components, or one (p).",
+        "// components, or one (p, div u).",
         "#pragma once",
         "",
         "#include <cmath>",
@@ -118,9 +126,9 @@ def main(path):
         "// clang-format off",
     ]
     for nd in (2, 3):
-        for ms, with_pressure in (("ms1", False), ("ms2", True)):
-            x, u, r, p = solution(nd, with_pressure)
-            f_u, f_r = forces(nd, x, u, r, p)
+        for ms in ("ms1", "ms2"):
+            x, u, r, p = solution(nd, ms)
+            f_u, f_r, div_u = forces(nd, x, u, r, p)
             tag = f"{ms}_{nd}d"
             subs = {x[i]: sp.Symbol(f"x[{i}]") for i in range(nd)}
 
@@ -133,6 +141,7 @@ def main(path):
                 emit(f"{tag}_pressure", nd, sub([p])),
                 emit(f"{tag}_force_displacement", nd, sub(f_u)),
                 emit(f"{tag}_force_rotation", nd, sub(f_r)),
+                emit(f"{tag}_div_displacement", nd, sub([div_u])),
                 "",
             ]
     out.append("// clang-format on")
