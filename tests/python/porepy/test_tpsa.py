@@ -141,3 +141,165 @@ def test_matrices_share_memory_with_raw_binding(monkeypatch):
                              (matrix.indptr, indptr)):
             # An empty array has no memory to share.
             assert wrapped.size == 0 or np.shares_memory(wrapped, raw), key
+
+
+# ---------------------------------------------------------------------------
+# Comparison with pp.Tpsa and properties of the matrices on the cases of tpsa_cases
+# ---------------------------------------------------------------------------
+from tpsa_cases import CASES, DIRICHLET, ROBIN, boundary_conditions_of  # noqa: E402
+
+DIRICHLET_KEYS = MATRIX_KEYS[:7]
+CASE_IDS = [c.name for c in CASES]
+# (matrix, components per face, components per cell)
+PATTERNS = [
+    ("stress", "nd", "nd"),
+    ("stress_rotation", "nd", "nr"),
+    ("stress_total_pressure", "nd", "1"),
+    ("rotation_displacement", "nr", "nd"),
+    ("rotation_rotation", "nr", "nr"),
+    ("solid_mass_displacement", "1", "nd"),
+    ("solid_mass_total_pressure", "1", "1"),
+]
+
+
+def _mpxa_matrices(case) -> dict[str, sps.csr_matrix]:
+    sd = case.grid
+    return _discretize(mpxa.Tpsa, sd, case.mu, boundary_conditions_of(case))
+
+
+def _sizes(sd: pp.Grid) -> dict[str, int]:
+    return {"nd": sd.dim, "nr": 1 if sd.dim == 2 else 3, "1": 1}
+
+
+def _divergence(sd: pp.Grid, m: int) -> sps.csr_matrix:
+    """Divergence of face quantities with m components per face: the sum over the faces
+    of a cell of the face value times the sign of the face in the cell. A face quantity
+    is a flux, so no face areas or volumes enter."""
+    return sps.kron(sps.csr_array(sd.cell_faces).T, sps.identity(m)).tocsr()
+
+
+@pytest.mark.parametrize("case", CASES, ids=CASE_IDS)
+def test_matrices_equal_pp_tpsa_on_all_cases(case):
+    """All entries of the seven face matrices (ten with conditions) equal PorePy's."""
+    sd = case.grid
+    bc = boundary_conditions_of(case)
+    # A Robin weight 0 gives an infinite coefficient 1 / alpha in PorePy, which enters as
+    # 2 |k| / (... + inf) = 0.
+    with np.errstate(divide="ignore"):
+        expected = _discretize(pp.Tpsa, sd, case.mu, bc)
+        actual = _discretize(mpxa.Tpsa, sd, case.mu, bc)
+    for key in MATRIX_KEYS if case.with_conditions else DIRICHLET_KEYS:
+        _assert_close(actual[key], expected[key], f"{case.name} {key}")
+
+
+@pytest.mark.parametrize("case", CASES, ids=CASE_IDS)
+def test_face_rows_couple_only_the_cells_of_the_face(case):
+    """Two-point stencil: a row of a face couples the cells of the face only, and a
+    boundary matrix only the data of the same face."""
+    sd = case.grid
+    size = _sizes(sd)
+    adjacency = sps.csr_array(abs(sd.cell_faces))
+    actual = _mpxa_matrices(case)
+    for key, rows, cols in PATTERNS:
+        allowed = sps.kron(
+            adjacency, np.ones((size[rows], size[cols]))
+        ).tocsr()
+        pattern = (abs(actual[key]) > 0).astype(float)
+        outside = pattern - pattern.multiply(allowed)
+        outside.eliminate_zeros()
+        assert outside.nnz == 0, key
+    for key, rows in [
+        ("bound_stress", "nd"),
+        ("bound_rotation_displacement", "nr"),
+        ("bound_mass_displacement", "1"),
+    ]:
+        coo = actual[key].tocoo()
+        assert np.all(coo.row // size[rows] == coo.col // sd.dim), key
+
+
+def _relative_difference(a, b, scale=None) -> float:
+    diff = abs(a - b).max() if (a - b).nnz else 0.0
+    if scale is None:
+        scale = max(abs(a).max(), abs(b).max(), 1e-300)
+    return diff / scale
+
+
+@pytest.mark.parametrize("case", CASES, ids=CASE_IDS)
+def test_couplings_are_adjoint_and_operators_symmetric_definite(case):
+    """Lemma 5.9: the pressure and rotation couplings are transposed of the displacement
+    couplings (5.43, 5.44), the stress operator is symmetric negative definite and the
+    solid mass operator symmetric negative semidefinite."""
+    sd = case.grid
+    nr = _sizes(sd)["nr"]
+    m = _mpxa_matrices(case)
+    div_u, div_r, div_p = _divergence(sd, sd.dim), _divergence(sd, nr), _divergence(sd, 1)
+
+    scale = max(abs(m["stress_total_pressure"]).max(), abs(m["solid_mass_displacement"]).max())
+    assert (
+        _relative_difference(
+            div_u @ m["stress_total_pressure"], -(div_p @ m["solid_mass_displacement"]).T, scale
+        )
+        <= 1e-12
+    )
+    # In 3d, PorePy's rotation coupling is not adjoint where the conditions differ between
+    # the components of a face (rollers) or carry component-wise Robin weights: its filters
+    # of the conditions act per column in stress_rotation and per row in
+    # rotation_displacement. mpxa reproduces PorePy; the relation is checked elsewhere.
+    pp_limit = sd.dim == 3 and case.with_conditions and (
+        case.name.endswith("roller") or case.name.endswith("robin")
+    )
+    if not pp_limit:
+        scale = max(abs(m["stress_rotation"]).max(), abs(m["rotation_displacement"]).max())
+        assert (
+            _relative_difference(
+                div_u @ m["stress_rotation"], (div_r @ m["rotation_displacement"]).T, scale
+            )
+            <= 1e-12
+        )
+
+    stress_op = (div_u @ m["stress"]).toarray()
+    mass_op = (div_p @ m["solid_mass_total_pressure"]).toarray()
+    for op, definite in ((stress_op, True), (mass_op, False)):
+        top = abs(op).max()
+        assert abs(op - op.T).max() <= 1e-12 * top
+        largest = np.linalg.eigvalsh(0.5 * (op + op.T)).max()
+        if definite:
+            assert largest < -1e-12 * top
+        else:
+            assert largest <= 1e-12 * top
+
+
+@pytest.mark.parametrize("case", CASES, ids=CASE_IDS)
+def test_constant_displacement_with_boundary_data_is_exact(case):
+    """A constant displacement u with Dirichlet data u and Neumann data 0 has zero stress,
+    the rotation flux u x N and the mass flux u . N on every face (Robin faces excepted:
+    PorePy's Robin coefficient does not keep a constant displacement stress free)."""
+    sd = case.grid
+    nd, nf, nc = sd.dim, sd.num_faces, sd.num_cells
+    m = _mpxa_matrices(case)
+    translation = np.array([0.7, -1.3, 2.1])[:nd]
+    u = np.tile(translation, nc)
+    data = np.where(case.types == DIRICHLET, translation[:, None], 0.0)
+    g = data.ravel("F")
+
+    sigma = (m["stress"] @ u + m["bound_stress"] @ g).reshape(nf, nd)
+    tau = (m["rotation_displacement"] @ u + m["bound_rotation_displacement"] @ g)
+    ups = m["solid_mass_displacement"] @ u + m["bound_mass_displacement"] @ g
+
+    normals = sd.face_normals[:nd].T
+    if nd == 2:
+        cross = translation[0] * normals[:, 1] - translation[1] * normals[:, 0]
+        cross = cross[:, None]
+    else:
+        cross = np.cross(translation, normals)
+    robin = np.any(case.types == ROBIN, axis=0)
+    keep = ~robin
+    assert keep.any()
+    scale = 2.1 * abs(m["stress"]).max()
+    np.testing.assert_allclose(sigma[keep], 0.0, atol=1e-12 * scale)
+    face_scale = 2.1 * sd.face_areas[keep]
+    nr = cross.shape[1]
+    err_tau = np.abs(tau.reshape(nf, nr)[keep] - cross[keep]).max(axis=1)
+    assert np.all(err_tau <= 1e-12 * face_scale)
+    err_ups = np.abs(ups[keep] - normals[keep] @ translation)
+    assert np.all(err_ups <= 1e-12 * face_scale)
