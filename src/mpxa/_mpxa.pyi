@@ -53,3 +53,14 @@ def tpfa(
 def mpfa(
     g_cpp: Grid, K_cpp: SecondOrderTensor, bc_cpp: dict[int, BoundaryCondition]
 ): ...
+
+# One CSR matrix: (data float64, indices int32, indptr int32, (num_rows, num_cols)). The
+# arrays are owned by NumPy (moved from C++, not copied) and writable.
+CsrTuple = tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int]]
+
+def tpsa(
+    grid: Grid,
+    shear_modulus: np.ndarray,
+    bc_type: np.ndarray | None = None,
+    robin_weight: np.ndarray | None = None,
+) -> dict[str, CsrTuple]: ...

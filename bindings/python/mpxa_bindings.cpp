@@ -4,6 +4,7 @@
 #include "discr_bindings.cpp"               // Include the header or source file
 #include "grid_bindings.cpp"                // Include the header or source file
 #include "tensor_bindings.cpp"              // Include the header or source file
+#include "tpsa_bindings.cpp"
 
 namespace py = pybind11;
 
@@ -19,4 +20,6 @@ PYBIND11_MODULE(_mpxa, m)
     init_tensor(m);
     // Bindings for the discretizations
     init_discr(m);
+    // Binding for the two-point stress approximation
+    init_tpsa(m);
 }
