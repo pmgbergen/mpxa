@@ -5,6 +5,13 @@ directory of this script): the grid (topology and PorePy's geometry), the shear 
 the seven face matrices of `pp.Tpsa` with homogeneous Dirichlet conditions on all boundary
 faces. The C++ tests read these files (tests/cpp/tpsa_reference.cpp).
 
+The cases `<grid>_<set>` with a boundary condition set (`neu`, `roller`, `robin`) also hold
+the conditions (`bc`: 0 Dirichlet, 1 Neumann, 2 Robin, -1 internal face, per face and component at
+nd*f + a,
+`robin_weight` at the same positions) and the three boundary matrices of `pp.Tpsa`. The
+sides of the box (x-, x+, y-, ...) are those of the unrotated grid; `rotated_*` grids are the
+Cartesian grid rotated by 30 degrees, so that the face normals are oblique.
+
 File format: whitespace-separated tokens. A header line `porepy <version>`, then blocks
 `<keyword> <sizes...>` followed by their data, in the order written by `write_case`.
 Floating point values are written with 17 significant digits.
@@ -30,6 +37,12 @@ MATRICES = [
     "solid_mass_displacement",
     "solid_mass_total_pressure",
 ]
+BOUND_MATRICES = [
+    "bound_stress",
+    "bound_rotation_displacement",
+    "bound_mass_displacement",
+]
+DIRICHLET, NEUMANN, ROBIN, INTERNAL = 0, 1, 2, -1
 
 
 def perturb_interior_nodes(g: pp.Grid, amplitude: float, seed: int) -> pp.Grid:
@@ -166,9 +179,78 @@ def contrast_shear_modulus(num_cells: int, seed: int) -> np.ndarray:
     return mu
 
 
-def discretize(g: pp.Grid, mu: np.ndarray) -> dict[str, sps.coo_array]:
-    """Run `pp.Tpsa` with Dirichlet conditions on all boundary faces."""
+def side_labels(g: pp.Grid) -> dict[int, str]:
+    """Label of each boundary face by the dominant direction of its outward normal: the
+    sides `x-`, `x+`, `y-`, `y+` (and `z-`, `z+` in 3d) of a box."""
+    labels = {}
+    cell_faces = sps.csr_array(g.cell_faces)
+    for f in g.get_all_boundary_faces():
+        # The sign of a face in its cell is +1 if the normal points out of the cell.
+        sign = cell_faces.data[cell_faces.indptr[f]]
+        outward = g.face_normals[: g.dim, f] * sign
+        d = int(np.argmax(np.abs(outward)))
+        labels[f] = ("xyz"[d]) + ("+" if outward[d] > 0 else "-")
+    return labels
+
+
+def boundary_conditions(g: pp.Grid, bc_set: str, seed: int):
+    """Types (nd x num_faces, values DIRICHLET, NEUMANN, ROBIN, INTERNAL) and Robin weights (nd x
+    num_faces) of a condition set, from the sides of the grid (see the module docstring).
+
+    - neu: Dirichlet on x-, Neumann elsewhere.
+    - roller: Dirichlet on x-. On y-faces Dirichlet in y, Neumann in x (and in 3d
+      Dirichlet in z, so that the tangential components of the face have different types);
+      on x+ Neumann in x, Dirichlet in the other components; on z-faces Dirichlet in z,
+      Neumann in x and y.
+    - robin: Dirichlet on x-, Robin elsewhere with weights that differ between components
+      and faces (log-uniform in [0.1, 10]), and the weights 0 on one face.
+    """
+    nd = g.dim
+    types = np.full((nd, g.num_faces), INTERNAL, dtype=int)
+    types[:, g.get_all_boundary_faces()] = DIRICHLET
+    weights = np.zeros((nd, g.num_faces))
+    rng = np.random.default_rng(seed)
+    labels = side_labels(g)
+    zero_weight_face = None
+    for f, side in labels.items():
+        if side == "x-":
+            continue
+        if bc_set == "neu":
+            types[:, f] = NEUMANN
+        elif bc_set == "roller":
+            if side[0] == "y":
+                types[:, f] = [NEUMANN, DIRICHLET, DIRICHLET][:nd]
+            elif side == "x+":
+                types[:, f] = [NEUMANN, DIRICHLET, DIRICHLET][:nd]
+            else:
+                types[:, f] = NEUMANN
+                types[2, f] = DIRICHLET
+        elif bc_set == "robin":
+            types[:, f] = ROBIN
+            if zero_weight_face is None:
+                zero_weight_face = f
+            else:
+                weights[:, f] = 10 ** rng.uniform(-1, 1, nd)
+        else:
+            raise ValueError(bc_set)
+    return types, weights
+
+
+def discretize(
+    g: pp.Grid,
+    mu: np.ndarray,
+    bc_types: np.ndarray | None = None,
+    robin_weight: np.ndarray | None = None,
+) -> dict[str, sps.coo_array]:
+    """Run `pp.Tpsa` with Dirichlet conditions on all boundary faces, or with the given
+    types and Robin weights (nd x num_faces)."""
     bc = pp.BoundaryConditionVectorial(g, g.get_all_boundary_faces(), "dir")
+    if bc_types is not None:
+        bc.is_dir[:] = bc_types == DIRICHLET
+        bc.is_neu[:] = bc_types == NEUMANN
+        bc.is_rob[:] = bc_types == ROBIN
+        for a in range(g.dim):
+            bc.robin_weight[a, a] = robin_weight[a]
     data = {
         pp.PARAMETERS: {
             KEYWORD: {
@@ -179,9 +261,13 @@ def discretize(g: pp.Grid, mu: np.ndarray) -> dict[str, sps.coo_array]:
         pp.DISCRETIZATION_MATRICES: {KEYWORD: {}},
     }
     discr = pp.Tpsa(KEYWORD)
-    discr.discretize(g, data)
+    # A Robin weight 0 gives an infinite Robin transmissibility coefficient in PorePy, 1 /
+    # alpha, which enters as 2 |k| / (... + inf) = 0.
+    with np.errstate(divide="ignore"):
+        discr.discretize(g, data)
     mats = data[pp.DISCRETIZATION_MATRICES][KEYWORD]
-    return {name: sps.coo_array(mats[name]) for name in MATRICES}
+    names = MATRICES + (BOUND_MATRICES if bc_types is not None else [])
+    return {name: sps.coo_array(mats[name]) for name in names}
 
 
 def _array(f, name: str, a: np.ndarray) -> None:
@@ -197,8 +283,15 @@ def _sparse(f, name: str, m: sps.coo_array) -> None:
         f.write(f"{r} {c} {v:.17g}\n")
 
 
-def write_case(path: Path, g: pp.Grid, mu: np.ndarray, mats: dict) -> None:
-    """Write one case. Two-dimensional grids are written with x and y coordinates."""
+def write_case(
+    path: Path,
+    g: pp.Grid,
+    mu: np.ndarray,
+    mats: dict,
+    bc: tuple[np.ndarray, np.ndarray] | None = None,
+) -> None:
+    """Write one case. Two-dimensional grids are written with x and y coordinates. With
+    `bc` = (types, Robin weights), the conditions and the boundary matrices follow."""
     nd = g.dim
     with open(path, "w") as f:
         f.write(f"porepy {pp.__version__}\n")
@@ -214,6 +307,11 @@ def write_case(path: Path, g: pp.Grid, mu: np.ndarray, mats: dict) -> None:
         _array(f, "cell_volumes", g.cell_volumes)
         for name in MATRICES:
             _sparse(f, name, mats[name])
+        if bc is not None:
+            _array(f, "bc", bc[0].ravel("F").astype(float))
+            _array(f, "robin_weight", bc[1].ravel("F"))
+            for name in BOUND_MATRICES:
+                _sparse(f, name, mats[name])
 
 
 def make_cases() -> dict[str, tuple[pp.Grid, np.ndarray]]:
@@ -232,10 +330,112 @@ def make_cases() -> dict[str, tuple[pp.Grid, np.ndarray]]:
     return cases
 
 
+def rotate(g: pp.Grid, axis: np.ndarray, angle: float) -> pp.Grid:
+    """Rotate the nodes of g about the axis (Rodrigues' formula) and recompute the
+    geometry. Face and cell numbering are unchanged."""
+    axis = axis / np.linalg.norm(axis)
+    K = np.array(
+        [[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]]
+    )
+    R = np.eye(3) + np.sin(angle) * K + (1 - np.cos(angle)) * (K @ K)
+    g.nodes = R @ g.nodes
+    g.compute_geometry()
+    return g
+
+
+def make_bc_grids() -> dict[str, pp.Grid]:
+    """Grids of the cases with boundary conditions; the rotated grids are rotated after
+    the sides have been labelled (see make_bc_cases)."""
+    return {
+        "cart_2d": pp.CartGrid([3, 2], [3.0, 2.0]),
+        "tensor_2d": pp.TensorGrid(
+            np.array([0.0, 0.5, 1.5, 2.0, 3.5]), np.array([0.0, 1.0, 1.25, 3.0])
+        ),
+        "tri_2d": pp.StructuredTriangleGrid([2, 2], [1.0, 1.0]),
+        "mixed_2d": mixed_2d(),
+        "cart_3d": pp.CartGrid([2, 2, 2], [1.0, 2.0, 1.5]),
+        "prism_3d": prism_3d(),
+        "tet_3d": pp.StructuredTetrahedralGrid([1, 1, 1], [1.0, 1.0, 1.0]),
+        "rotated_2d": pp.CartGrid([3, 2], [3.0, 2.0]),
+        "rotated_3d": pp.CartGrid([2, 2, 2], [1.0, 2.0, 1.5]),
+    }
+
+
+# Condition sets of each grid of make_bc_grids.
+BC_SETS = {
+    "cart_2d": ["neu", "roller", "robin"],
+    "tensor_2d": ["roller"],
+    "tri_2d": ["neu", "roller"],
+    "mixed_2d": ["neu", "robin"],
+    "cart_3d": ["neu", "roller", "robin"],
+    "prism_3d": ["roller"],
+    "tet_3d": ["neu"],
+    "rotated_2d": ["roller", "robin"],
+    "rotated_3d": ["neu", "roller", "robin"],
+}
+
+
+def make_bc_cases() -> dict:
+    """Cases with boundary conditions: name -> (grid, shear modulus, types, Robin weights).
+    The sides of the rotated grids are those of the unrotated box. Every `roller` case in
+    3d has faces whose tangential components have different types."""
+    cases = {}
+    for i, (grid_name, g) in enumerate(make_bc_grids().items()):
+        g.compute_geometry()
+        for j, bc_set in enumerate(BC_SETS[grid_name]):
+            types, weights = boundary_conditions(g, bc_set, seed=10 * i + j)
+            if bc_set == "robin":
+                # PorePy computes the Robin weight of the rotation as 1 - Xi, which loses
+                # accuracy when alpha << 2 mu / delta; keep the contrast moderate.
+                mu = 10 ** np.random.default_rng(400 + i).uniform(-1, 1, g.num_cells)
+            elif j % 2:
+                mu = contrast_shear_modulus(g.num_cells, seed=200 + i)
+            else:
+                mu = shear_modulus(g.num_cells, seed=300 + i)
+            cases[f"{grid_name}_{bc_set}"] = (g, mu, types, weights)
+        if grid_name.startswith("rotated"):
+            # The geometry is recomputed after the conditions are set on the box.
+            angle = np.pi / 6
+            axis = np.array([0.0, 0.0, 1.0] if g.dim == 2 else [1.0, 2.0, 3.0])
+            for bc_set in BC_SETS[grid_name]:
+                case = cases[f"{grid_name}_{bc_set}"]
+                cases[f"{grid_name}_{bc_set}"] = (
+                    rotate_copy(case[0], axis, angle),
+                ) + case[1:]
+    for name, (g, _, types, _) in cases.items():
+        if name.endswith("roller") and g.dim == 3:
+            assert has_mixed_tangential_face(g, types), name
+    return cases
+
+
+def rotate_copy(g: pp.Grid, axis: np.ndarray, angle: float) -> pp.Grid:
+    h = g.copy()
+    return rotate(h, axis, angle)
+
+
+def has_mixed_tangential_face(g: pp.Grid, types: np.ndarray) -> bool:
+    """True if some boundary face has Dirichlet and Neumann among the two components
+    other than the one closest to its normal."""
+    for f in g.get_all_boundary_faces():
+        closest = int(np.argmax(np.abs(g.face_normals[: g.dim, f])))
+        tangential = {types[a, f] for a in range(g.dim) if a != closest}
+        if {DIRICHLET, NEUMANN} <= tangential:
+            return True
+    return False
+
+
 def main(out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
     for name, (g, mu) in make_cases().items():
         write_case(out / f"{name}.txt", g, mu, discretize(g, mu))
+    for name, (g, mu, types, weights) in make_bc_cases().items():
+        write_case(
+            out / f"{name}.txt",
+            g,
+            mu,
+            discretize(g, mu, types, weights),
+            (types, weights),
+        )
 
 
 if __name__ == "__main__":
