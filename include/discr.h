@@ -61,14 +61,19 @@ struct TpsaDiscretization
 // global coordinate directions, at nd * f + a in `bc_type` (entries of internal faces are
 // ignored); different components of a face may have different types:
 //   Dirichlet  u_a = g_a,
-//   Neumann    (sigma n)_a = g_a with n the outward normal, integrated over the face (a force).
-// The data g, at nd * f + a, enter through the bound_* matrices.
+//   Neumann    (sigma n)_a = g_a with n the outward normal, integrated over the face (a force),
+//   Robin      (sigma n)_a + alpha_a u_a = g_a, with alpha_a >= 0 in `robin_weight[nd f + a]`
+//              (empty if no condition is Robin) and g_a integrated over the face.
+// A face has Robin in all components or in none. The data g, at nd * f + a, enter through the
+// bound_* matrices. Robin is PorePy's single-datum form with a diagonal weight; Robin with
+// alpha = 0 is the Neumann condition.
 //
 // The boundary treatment reproduces PorePy's `Tpsa` (version 1.14), including its limits: the
 // rotation entries of a face with different types in its tangential components, and of a
 // face with mixed conditions that is not aligned with a coordinate axis, are not those of a
 // consistent per-component derivation, so a linear displacement is not reproduced exactly
-// there. Pure Neumann problems are discretized without complaint (the singular system
+// there; the Robin conditions are PorePy's own, for which a constant displacement is not
+// stress free. Pure Neumann problems are discretized without complaint (the singular system
 // is the caller's concern). See records/notes/tpsa.md.
 //
 // The face stress, rotation flux and solid mass flux of eq. (3.7), (3.8), (1.15) are
@@ -83,10 +88,12 @@ struct TpsaDiscretization
 // topology and on which types occur on a boundary face (all matrices store whole blocks per
 // face; a matrix has no block on a face where it is zero for the types of the face), not on
 // the values. Throws std::invalid_argument for a wrong size, a non-positive or non-finite
-// shear modulus or a Robin condition, and std::runtime_error for a face at zero distance
-// from a cell centre.
+// shear modulus, a negative or non-finite Robin weight, a Robin condition without weights,
+// or a boundary face with Robin in some but not all components, and std::runtime_error for a
+// face at zero distance from a cell centre.
 TpsaDiscretization tpsa(const Grid& grid, std::span<const double> shear_modulus,
-                        std::span<const BoundaryCondition> bc_type);
+                        std::span<const BoundaryCondition> bc_type,
+                        std::span<const double> robin_weight);
 
 // Homogeneous Dirichlet conditions on all boundary faces and components.
 TpsaDiscretization tpsa(const Grid& grid, std::span<const double> shear_modulus);

@@ -57,25 +57,28 @@ FaceCoefficients face_coefficients(double area, std::span<const double> mu,
 
 // Coefficients of one component of a boundary face with the condition `type`, from the face
 // area |k|, the shear modulus mu and the cell-face distance delta of its cell, with
-// w = 2 mu / delta:
-//   type       m   Xi   Xi~   t                d              b
-//   Dirichlet  w   0    1     2 |k| mu / delta 1              t
-//   Neumann    w   1    0     0                1 / (|k| w)    1
+// w = 2 mu / delta and, for Robin, the weight alpha >= 0 of sigma_a + alpha u_a = g_a:
+//   type       m         Xi         Xi~        t                          d              b
+//   Dirichlet  w         0          1          2 |k| mu / delta           1              t
+//   Neumann    w         1          0          0                          1 / (|k| w)    1
+//   Robin      w + alpha w / m       alpha / m  2 |k| alpha mu /           1 / (|k| m) +  Xi + t
+//                                               (alpha delta + mu)         alpha / m
 // The face value of the displacement component is u_k = Xi u_i + Xi~ (stress contribution
 // of r and p) + d g; t is the coefficient of the stress -t s_i u_i; b multiplies the datum g
-// in the stress on the face. The Dirichlet t has the form of the internal face
-// (eq. (A2.26)).
+// in the stress on the face. Robin with alpha = 0 gives exactly the Neumann values. Xi~ is
+// evaluated as alpha / m, not 1 - Xi. The Dirichlet t has the form of the internal face
+// (eq. (A2.26)); all expressions stay finite for any positive mu and finite alpha.
 struct BoundaryCoefficients
 {
     double transmissibility;  // t
     double xi;                // Xi, weight of the displacement of the cell
     double xi_tilde;          // Xi~, weight of rotation and pressure of the cell
-    double weight;            // m, 2 mu / delta
+    double weight;            // m, the sum of 2 mu / delta and the Robin weight
     double data_weight;       // d, weight of the datum in the face displacement
     double stress_datum;      // b, coefficient of the datum in the face stress
 };
 BoundaryCoefficients boundary_coefficients(double area, double mu, double delta,
-                                           BoundaryCondition type);
+                                           BoundaryCondition type, double alpha);
 
 // Rotation operators of a face with normal N, as dense row-major arrays with at most
 // 3 x 3 entries (indices [a * columns + b]):
@@ -89,6 +92,13 @@ struct RotationBlocks
 };
 RotationBlocks rotation_blocks(int nd, std::span<const double> normal);
 
+// The scalar 1 / delta^mu = 2 mu / delta + sum_a alpha_a (N_a / |k|)^2 of a boundary face
+// (the second term for Robin faces only), the counterpart of 2 (w_i + w_j) of an internal
+// face, which scales the rotation-rotation and solid mass-pressure entries.
+// `robin_weight` is empty unless the face is Robin.
+double boundary_mean_modulus(double area, double mu, double delta, std::span<const double> normal,
+                             std::span<const double> robin_weight);
+
 // Entries of the rotation blocks of a boundary face with sign s, in cell i, for the
 // conditions `types` and coefficients `coef` of its nd components. `stress_rotation`
 // (nd x nr) and `rotation_rotation` (nr x nr) are row-major [a * columns + b]:
@@ -96,7 +106,7 @@ RotationBlocks rotation_blocks(int nd, std::span<const double> normal);
 //                     -[T_a != Neumann] Rs_a Xi~_a              (2d)
 //   rotation_rotation -s [T_a != Dirichlet] (Rs Rd)_{a,b} / (A |k|)               (3d)
 //                     -s sum_a [T_a != Dirichlet] Rd_a Rs_a / (A |k|)             (2d)
-// with A = 2 mu / delta. These are the entries of PorePy's Tpsa, whose filters
+// with A = boundary_mean_modulus(). These are the entries of PorePy's Tpsa, whose filters
 // act on rows (3d stress_rotation, rotation_rotation) and on the common component of Rs and
 // Rd (2d); they are computed in one place so that a different treatment of faces with
 // different conditions in the tangential components changes this function only.
