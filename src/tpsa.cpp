@@ -305,7 +305,10 @@ bool stored(const FaceMatrix& matrix, int face)
     return matrix.pattern.row_ptr[rows * (face + 1)] > matrix.pattern.row_ptr[rows * face];
 }
 
-// The ten matrices of the discretization under construction.
+// The ten matrices of the discretization under construction. The write_* functions below
+// compute the entries of one face and store them in the value arrays of these matrices, at
+// the positions that the sparsity patterns reserve (FaceMatrix::at); they do not output
+// anything else.
 struct Matrices
 {
     FaceMatrix stress, stress_rotation, stress_total_pressure, rotation_displacement,
@@ -346,67 +349,157 @@ struct Matrices
     }
 };
 
-// Writes the entries of boundary face f (one cell, rank 0), see the table in discr.h.
+// The coefficients of a boundary face (one cell), computed once and used by every matrix.
+struct BoundaryFace
+{
+    int face;
+    double sign;  // sign of the face in its cell
+    double area;
+    std::span<const double> normal;
+    std::span<const BoundaryCondition> types;  // per component
+    std::array<BoundaryCoefficients, 3> coef;  // per component
+    double delta_mu;                           // stabilisation of the solid mass flux
+    BoundaryRotationEntries rotation;
+};
+
+BoundaryFace boundary_face(const Grid& grid, int f, double mu, const RotationBlocks& rot,
+                           std::span<const BoundaryCondition> bc_type,
+                           std::span<const double> robin_weight)
+{
+    const int nd = grid.dim();
+    BoundaryFace face{
+        f, 0, grid.face_area(f), grid.face_normal(f), bc_type.subspan(size_t(nd) * f, nd), {},
+        0, {}};
+    const int cell = grid.cells_of_face(f)[0];
+    face.sign = grid.sign_of_face_cell(f, cell);
+    const double delta = cell_face_distance(grid, f, cell);
+
+    // Robin weights are given for a face that has Robin conditions, which then hold in all
+    // components (validate_input()).
+    std::span<const double> alpha;
+    if (face.types[0] == BoundaryCondition::Robin) alpha = robin_weight.subspan(size_t(nd) * f, nd);
+    for (int a = 0; a < nd; ++a)
+        face.coef[a] = boundary_coefficients(face.area, mu, delta, face.types[a],
+                                             alpha.empty() ? 0.0 : alpha[a]);
+
+    const double mean_modulus = boundary_mean_modulus(face.area, mu, delta, face.normal, alpha);
+    // The stabilisation of the solid mass flux follows the condition of the component
+    // closest to the face normal; it is absent if that component is Dirichlet.
+    const bool stabilised =
+        face.types[closest_component(nd, face.normal)] != BoundaryCondition::Dirichlet;
+    face.delta_mu = stabilised ? 1 / mean_modulus : 0.0;
+    face.rotation = boundary_rotation_entries(nd, rot, face.types, face.coef, face.sign, face.area,
+                                              mean_modulus);
+    return face;
+}
+
+// Entries of the stress matrices of a boundary face: stress, stress_rotation and
+// stress_total_pressure, if the pattern stores the face (BoundaryRule).
+void write_boundary_stress(const BoundaryFace& face, int nd, int nr, Matrices& m)
+{
+    const int f = face.face;
+    if (!stored(m.stress, f)) return;
+    for (int a = 0; a < nd; ++a)
+    {
+        const bool not_neumann = face.types[a] != BoundaryCondition::Neumann;
+        m.stress.at(f, a, 0, 0) = -face.coef[a].transmissibility * face.sign;
+        m.stress_total_pressure.at(f, a, 0, 0) =
+            not_neumann ? face.normal[a] * face.coef[a].xi_tilde : 0.0;
+        for (int b = 0; b < nr; ++b)
+            m.stress_rotation.at(f, a, 0, b) = face.rotation.stress_rotation[a * nr + b];
+    }
+}
+
+// Entries of the rotation and solid mass matrices of a boundary face that couple to the
+// displacement and rotation of its cell, if the pattern stores the face.
+void write_boundary_rotation_and_mass(const BoundaryFace& face, const RotationBlocks& rot, int nd,
+                                      int nr, Matrices& m)
+{
+    const int f = face.face;
+    if (stored(m.rotation_rotation, f))
+        for (int a = 0; a < nr; ++a)
+            for (int b = 0; b < nr; ++b)
+                m.rotation_rotation.at(f, a, 0, b) = face.rotation.rotation_rotation[a * nr + b];
+    if (stored(m.mass_displacement, f))
+        for (int b = 0; b < nd; ++b)
+            m.mass_displacement.at(f, 0, 0, b) = face.normal[b] * face.coef[b].xi;
+    if (stored(m.rotation_displacement, f))
+        for (int a = 0; a < nr; ++a)
+            for (int b = 0; b < nd; ++b)
+                m.rotation_displacement.at(f, a, 0, b) =
+                    -rot.rotation_displacement[a * nd + b] * face.coef[b].xi;
+}
+
+// Entries of the three bound_* matrices, which multiply the boundary data g (columns of the
+// face): stress s b g, rotation -Rd d g, solid mass N d g.
+void write_bound_matrices(const BoundaryFace& face, const RotationBlocks& rot, int nd, int nr,
+                          Matrices& m)
+{
+    const int f = face.face;
+    for (int a = 0; a < nd; ++a)
+        m.bound_stress.at(f, a, 0, 0) = face.sign * face.coef[a].stress_datum;
+    for (int b = 0; b < nd; ++b)
+    {
+        m.bound_mass_displacement.at(f, 0, 0, b) = face.normal[b] * face.coef[b].data_weight;
+        for (int a = 0; a < nr; ++a)
+            m.bound_rotation_displacement.at(f, a, 0, b) =
+                -rot.rotation_displacement[a * nd + b] * face.coef[b].data_weight;
+    }
+}
+
+// Stores the entries of boundary face f (one cell, rank 0), see the table in discr.h.
 void write_boundary_face(const Grid& grid, int f, double mu, const RotationBlocks& rot,
                          std::span<const BoundaryCondition> bc_type,
                          std::span<const double> robin_weight, Matrices& m)
 {
     const int nd = grid.dim();
     const int nr = num_rotation_components(nd);
-    const int cell = grid.cells_of_face(f)[0];
+    const BoundaryFace face = boundary_face(grid, f, mu, rot, bc_type, robin_weight);
+    // Always stored: -|k| delta^mu s, as for internal faces.
+    m.mass_total_pressure.at(f, 0, 0, 0) = -face.area * face.delta_mu * face.sign;
+    write_boundary_stress(face, nd, nr, m);
+    write_boundary_rotation_and_mass(face, rot, nd, nr, m);
+    write_bound_matrices(face, rot, nd, nr, m);
+}
+
+// Stores the entries of internal face f, with cells[0] and cells[1] its two cells.
+void write_internal_face(const Grid& grid, int f, std::span<const double> shear_modulus,
+                         const RotationBlocks& rot, Matrices& m)
+{
+    const int nd = grid.dim();
+    const int nr = num_rotation_components(nd);
+    const auto cells = grid.cells_of_face(f);
     const auto& normal = grid.face_normal(f);
     const double area = grid.face_area(f);
-    const double delta = cell_face_distance(grid, f, cell);
-    const double sign = grid.sign_of_face_cell(f, cell);
 
-    const std::span<const BoundaryCondition> types = bc_type.subspan(size_t(nd) * f, nd);
-    std::span<const double> alpha;
-    if (types[0] == BoundaryCondition::Robin) alpha = robin_weight.subspan(size_t(nd) * f, nd);
-    std::array<BoundaryCoefficients, 3> coef;
-    for (int a = 0; a < nd; ++a)
-        coef[a] = boundary_coefficients(area, mu, delta, types[a], alpha.empty() ? 0.0 : alpha[a]);
-
-    const double mean_modulus = boundary_mean_modulus(area, mu, delta, normal, alpha);
-    // The stabilisation of the solid mass flux follows the condition of the component
-    // closest to the face normal; it is absent if that component is Dirichlet.
-    const bool stabilised = types[closest_component(nd, normal)] != BoundaryCondition::Dirichlet;
-    const double delta_mu = stabilised ? 1 / mean_modulus : 0.0;
-    m.mass_total_pressure.at(f, 0, 0, 0) = -area * delta_mu * sign;
-
-    // Each matrix writes the block of the face if the pattern stores it (BoundaryRule).
-    const auto rotation = boundary_rotation_entries(nd, rot, types, coef, sign, area, mean_modulus);
-    if (stored(m.stress, f))
+    std::array<double, 2> mu{}, delta{};
+    for (int s = 0; s < 2; ++s)
     {
+        mu[s] = shear_modulus[cells[s]];
+        delta[s] = cell_face_distance(grid, f, cells[s]);
+    }
+    const FaceCoefficients coef = face_coefficients(area, mu, delta);
+
+    for (int s = 0; s < 2; ++s)
+    {
+        // Position of this cell among the sorted cells of the face.
+        const int rank = cells[s] > cells[1 - s] ? 1 : 0;
+        const double sign = grid.sign_of_face_cell(f, cells[s]);
+
         for (int a = 0; a < nd; ++a)
         {
-            const bool not_neumann = types[a] != BoundaryCondition::Neumann;
-            m.stress.at(f, a, 0, 0) = -coef[a].transmissibility * sign;
-            m.stress_total_pressure.at(f, a, 0, 0) =
-                not_neumann ? normal[a] * coef[a].xi_tilde : 0.0;
+            m.stress.at(f, a, rank, 0) = -coef.transmissibility * sign;
+            m.stress_total_pressure.at(f, a, rank, 0) = normal[a] * coef.xi_tilde[s];
             for (int b = 0; b < nr; ++b)
-                m.stress_rotation.at(f, a, 0, b) = rotation.stress_rotation[a * nr + b];
+                m.stress_rotation.at(f, a, rank, b) =
+                    -rot.stress_rotation[a * nr + b] * coef.xi_tilde[s];
+            m.mass_displacement.at(f, 0, rank, a) = normal[a] * coef.xi[s];
         }
-    }
-    if (stored(m.rotation_rotation, f))
-        for (int a = 0; a < nr; ++a)
-            for (int b = 0; b < nr; ++b)
-                m.rotation_rotation.at(f, a, 0, b) = rotation.rotation_rotation[a * nr + b];
-    if (stored(m.mass_displacement, f))
-        for (int b = 0; b < nd; ++b) m.mass_displacement.at(f, 0, 0, b) = normal[b] * coef[b].xi;
-    if (stored(m.rotation_displacement, f))
         for (int a = 0; a < nr; ++a)
             for (int b = 0; b < nd; ++b)
-                m.rotation_displacement.at(f, a, 0, b) =
-                    -rot.rotation_displacement[a * nd + b] * coef[b].xi;
-
-    // Boundary data g (columns of the face): stress s b g, rotation -Rd d g, solid mass N d g.
-    for (int a = 0; a < nd; ++a) m.bound_stress.at(f, a, 0, 0) = sign * coef[a].stress_datum;
-    for (int b = 0; b < nd; ++b)
-    {
-        m.bound_mass_displacement.at(f, 0, 0, b) = normal[b] * coef[b].data_weight;
-        for (int a = 0; a < nr; ++a)
-            m.bound_rotation_displacement.at(f, a, 0, b) =
-                -rot.rotation_displacement[a * nd + b] * coef[b].data_weight;
+                m.rotation_displacement.at(f, a, rank, b) =
+                    -rot.rotation_displacement[a * nd + b] * coef.xi[s];
+        m.mass_total_pressure.at(f, 0, rank, 0) = -area * coef.delta_mu * sign;
     }
 }
 
@@ -462,7 +555,6 @@ TpsaDiscretization tpsa(const Grid& grid, std::span<const double> shear_modulus,
 {
     validate_input(grid, shear_modulus, bc_type, robin_weight);
     const int nd = grid.dim();
-    const int nr = num_rotation_components(nd);
 
     const std::vector<FaceTypes> types = face_types(grid, bc_type);
 
@@ -470,48 +562,12 @@ TpsaDiscretization tpsa(const Grid& grid, std::span<const double> shear_modulus,
 
     for (int f = 0; f < grid.num_faces(); ++f)
     {
-        const auto cells = grid.cells_of_face(f);
-        const int n_cells = static_cast<int>(cells.size());
-        const auto& normal = grid.face_normal(f);
-        const double area = grid.face_area(f);
-        const RotationBlocks rot = rotation_blocks(nd, normal);
-
-        if (n_cells == 1)
-        {
-            write_boundary_face(grid, f, shear_modulus[cells[0]], rot, bc_type, robin_weight, m);
-            continue;
-        }
-
-        std::array<double, 2> mu{}, delta{};
-        for (int s = 0; s < n_cells; ++s)
-        {
-            mu[s] = shear_modulus[cells[s]];
-            delta[s] = cell_face_distance(grid, f, cells[s]);
-        }
-        const FaceCoefficients coef =
-            face_coefficients(area, {mu.data(), size_t(n_cells)}, {delta.data(), size_t(n_cells)});
-
-        for (int s = 0; s < n_cells; ++s)
-        {
-            // Position of this cell among the sorted cells of the face.
-            const int rank = cells[s] > cells[1 - s] ? 1 : 0;
-            const double sign = grid.sign_of_face_cell(f, cells[s]);
-
-            for (int a = 0; a < nd; ++a)
-            {
-                m.stress.at(f, a, rank, 0) = -coef.transmissibility * sign;
-                m.stress_total_pressure.at(f, a, rank, 0) = normal[a] * coef.xi_tilde[s];
-                for (int b = 0; b < nr; ++b)
-                    m.stress_rotation.at(f, a, rank, b) =
-                        -rot.stress_rotation[a * nr + b] * coef.xi_tilde[s];
-                m.mass_displacement.at(f, 0, rank, a) = normal[a] * coef.xi[s];
-            }
-            for (int a = 0; a < nr; ++a)
-                for (int b = 0; b < nd; ++b)
-                    m.rotation_displacement.at(f, a, rank, b) =
-                        -rot.rotation_displacement[a * nd + b] * coef.xi[s];
-            m.mass_total_pressure.at(f, 0, rank, 0) = -area * coef.delta_mu * sign;
-        }
+        const RotationBlocks rot = rotation_blocks(nd, grid.face_normal(f));
+        if (grid.cells_of_face(f).size() == 1)
+            write_boundary_face(grid, f, shear_modulus[grid.cells_of_face(f)[0]], rot, bc_type,
+                                robin_weight, m);
+        else
+            write_internal_face(grid, f, shear_modulus, rot, m);
     }
 
     TpsaDiscretization out;
