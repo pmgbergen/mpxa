@@ -364,14 +364,14 @@ class Tpsa(pp.Tpsa):
             negative Robin weights or a wrong number of cells.
 
     Known limits, reproduced from ``pp.Tpsa`` so that the two agree to round-off
-    (PorePy issues gh-1868, gh-1869 and gh-1870):
+    (PorePy issues pmgbergen/porepy#1868, #1869 and #1870):
         - A face with different types in its tangential components in 3d (for example
           Dirichlet and Neumann) gives rotation entries that do not reproduce a linear
-          displacement exactly (gh-1868).
+          displacement exactly (#1868).
         - Robin conditions are PorePy's own: a constant displacement is not stress free
-          (gh-1869).
+          (#1869).
         - Mixed conditions on faces that are not aligned with a coordinate axis have the
-          same inconsistency in the rotation entries (gh-1870).
+          same inconsistency in the rotation and solid-mass entries (#1870).
         Pure Neumann problems are discretized without complaint; the singular system is
         the caller's concern.
 
