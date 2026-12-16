@@ -33,10 +33,7 @@ Mat dense(const CompressedDataStorage<double>& m)
     return out;
 }
 
-int num_rotation_components(int nd)
-{
-    return nd == 3 ? 3 : 1;
-}
+using tpsa_detail::num_rotation_components;
 
 // A grid with the shear modulus of a test case.
 struct Source
@@ -821,7 +818,7 @@ TEST(TpsaProperties, ConstantDisplacementWithBoundaryDataIsExactOnEveryFace)
 namespace
 {
 // Conditions for a grid with axis-aligned faces for which PorePy's scheme reproduces a linear
-// displacement exactly (records/notes/tpsa.md): one type per face and component in 2d; in 3d
+// displacement exactly (see discr.h): one type per face and component in 2d; in 3d
 // the two tangential components of a face have the same type, the normal component any.
 std::vector<BC> exact_conditions_axis_aligned(const Grid& grid, unsigned seed)
 {
@@ -881,7 +878,7 @@ LinearField random_linear_field(int nd, unsigned seed)
 // normal Neumann with tangential Dirichlet), and one type per face on oblique faces.
 // Not tested, because the scheme (PorePy's) is not exact there: oblique faces with mixed
 // conditions, and axis-aligned 3d faces whose tangential components mix Dirichlet and
-// Neumann (see records/notes/tpsa.md, and the mpxa issue that reminds of PorePy's limits).
+// Neumann (see discr.h; these are limits of PorePy's scheme, which this one reproduces).
 TEST(TpsaProperties, ExactFluxesWithMixedConditionsOnAxisAlignedFaces)
 {
     const double mu = 2.5;

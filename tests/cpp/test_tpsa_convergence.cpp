@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "../../include/discr.h"
+#include "../../include/tpsa_detail.h"
 #include "hand_built_grids.h"
 #include "tpsa_manufactured.h"
 
@@ -31,10 +32,7 @@ using SparseMat = Eigen::SparseMatrix<double>;
 using Vec = Eigen::VectorXd;
 using Triplets = std::vector<Eigen::Triplet<double>>;
 
-int num_rotation_components(int nd)
-{
-    return nd == 3 ? 3 : 1;
-}
+using tpsa_detail::num_rotation_components;
 
 SparseMat to_eigen(const CompressedDataStorage<double>& m)
 {
@@ -675,7 +673,8 @@ INSTANTIATE_TEST_SUITE_P(
     case_name);
 // With mixed conditions only the soft inclusion is a case: for mu_in = 1e6, which touches the
 // Neumann sides, the rate of r in the inclusion stays between 0.8 and 0.9 up to 256 cells per
-// side (records/experiments/004-tpsa-bc-convergence.md).
+// side. The stiff inclusion's displacement is fixed only through the soft region there, and
+// the error, concentrated in the interior of the stiff region, decays only pre-asymptotically.
 INSTANTIATE_TEST_SUITE_P(MixedHeterogeneous2d, TpsaConvergence,
                          ::testing::Combine(::testing::Values(Case{
                                                 "HET", 2, false, cells_2d_het, 1e-6, {}, "MIXED"}),

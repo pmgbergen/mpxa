@@ -728,7 +728,7 @@ TEST(TpsaDetail, ClosestComponentTakesFirstOnTies)
 // Dirichlet in x, Neumann in y (t = (6, 0), Xi = (0, 1), Xi~ = (1, 0), d = (1, 1/6),
 // b = (6, 1)); A = w = 6; the closest component x is Dirichlet, so P = 0.
 // R_hat = (N_y, -N_x) = (0, -1), R_bar = (-N_y, N_x) = (0, 1). The table of
-// records/notes/tpsa.md gives
+// boundary entries in discr.h gives
 //   stress -s t = (-6, 0); stress_rotation -[a != N] R_hat_a Xi~_a = (0, 0);
 //   stress_total_pressure [a != N] N_a Xi~_a = (1, 0); rotation_displacement -R_bar_b Xi_b =
 //   (0, -1); rotation_rotation -s sum_a [a != D] R_bar_a R_hat_a / (A |k|) = 1/6;
