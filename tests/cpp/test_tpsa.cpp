@@ -481,6 +481,52 @@ TEST(Tpsa, RejectsInvalidInput)
     EXPECT_THROW(tpsa(*line, std::vector<double>(3, 1.0)), std::invalid_argument);
 }
 
+namespace
+{
+// A 2x2 Cartesian grid with three-component geometry, rotated by `tilt` about the x axis and
+// shifted by `z_offset` in z (before the rotation, so a zero tilt gives the plane z = z_offset).
+std::unique_ptr<Grid> grid_with_3d_geometry(double tilt, double z_offset)
+{
+    auto grid = cartesian(2, {2, 2});
+    const double c = std::cos(tilt), s = std::sin(tilt);
+    auto rotate = [&](std::vector<std::vector<double>> vectors, double shift)
+    {
+        for (auto& v : vectors)
+        {
+            const double y = v[1], z = shift;
+            v = {v[0], c * y - s * z, s * y + c * z};
+        }
+        return vectors;
+    };
+    grid->set_face_normals(rotate(grid->face_normals(), 0.0));
+    grid->set_face_centers(rotate(grid->face_centers(), z_offset));
+    grid->set_cell_centers(rotate(grid->cell_centers(), z_offset));
+    return grid;
+}
+}  // namespace
+
+// A 2d grid must be parallel to the xy plane: the 2d entries use only the x and y components
+// of the face normals.
+TEST(Tpsa, RejectsTilted2dGrid)
+{
+    const std::vector<double> mu(4, 1.0);
+    for (double tilt : {0.4, 1e-6})
+    {
+        auto grid = grid_with_3d_geometry(tilt, 0.0);
+        EXPECT_THROW(tpsa(*grid, mu), std::invalid_argument) << "tilt = " << tilt;
+    }
+}
+
+TEST(Tpsa, AcceptsPlanar2dGridWithThreeComponentGeometry)
+{
+    const std::vector<double> mu(4, 1.0);
+    for (double z_offset : {0.0, 0.7})
+    {
+        auto grid = grid_with_3d_geometry(0.0, z_offset);
+        EXPECT_NO_THROW(tpsa(*grid, mu)) << "z = " << z_offset;
+    }
+}
+
 TEST(Tpsa, ThrowsForZeroCellFaceDistance)
 {
     auto grid = cartesian(2, {2, 1});
