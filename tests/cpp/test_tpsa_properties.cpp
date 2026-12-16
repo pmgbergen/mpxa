@@ -769,6 +769,44 @@ Conditions random_conditions(const Grid& grid, unsigned seed, bool mixed, bool r
     if (!robin) c.robin_weight.clear();
     return c;
 }
+// A constant displacement u with Dirichlet data u and Neumann data 0 gives zero stress on
+// every face, and the exact rotation flux tau = u x N and mass flux upsilon = u . N: on each
+// component the face value of the displacement is u, whatever the condition. The faces with
+// a Robin condition are skipped (a constant displacement is not stress free there).
+void expect_constant_displacement_is_exact(const Grid& grid, const CellSystem& sys,
+                                           const std::vector<BC>& type)
+{
+    const int nd = grid.dim(), nc = grid.num_cells(), nf = grid.num_faces();
+    const double translation[3] = {0.7, -1.3, 2.1};
+    Vec u(nd * nc), g = Vec::Zero(nd * nf);
+    for (int c = 0; c < nc; ++c)
+        for (int k = 0; k < nd; ++k) u(nd * c + k) = translation[k];
+    for (int f = 0; f < nf; ++f)
+        for (int k = 0; k < nd; ++k)
+            if (!is_internal(grid, f) && type[nd * f + k] == BC::Dirichlet)
+                g(nd * f + k) = translation[k];
+    const Vec sigma = sys.sigma(u, Vec::Zero(sys.nr * nc), Vec::Zero(nc), g);
+    const Vec tau = sys.tau(u, Vec::Zero(sys.nr * nc), g);
+    const Vec ups = sys.upsilon(u, Vec::Zero(nc), g);
+    const double stress_scale = 2.1 * max_abs(sys.stress);
+    for (int f = 0; f < nf; ++f)
+    {
+        const auto N = embed(grid.face_normal(f));
+        const auto uxN = cross(embed(std::vector<double>(translation, translation + nd)), N);
+        const double scale = 2.1 * grid.face_area(f);
+        const bool robin = !is_internal(grid, f) && type[nd * f] == BC::Robin;
+        for (int k = 0; k < nd && !robin; ++k)
+            EXPECT_NEAR(sigma(nd * f + k), 0.0, 1e-12 * stress_scale) << "face " << f;
+        if (robin) continue;
+        for (int k = 0; k < sys.nr; ++k)
+            EXPECT_NEAR(tau(sys.nr * f + k), uxN[nd == 3 ? k : 2], 1e-12 * scale) << "face " << f;
+        EXPECT_NEAR(
+            ups(f),
+            translation[0] * N[0] + translation[1] * N[1] + (nd == 3 ? translation[2] * N[2] : 0.0),
+            1e-12 * scale)
+            << "face " << f;
+    }
+}
 }  // namespace
 
 // A constant displacement u with Dirichlet data u and Neumann data 0 gives zero stress on
@@ -781,37 +819,9 @@ TEST(TpsaProperties, ConstantDisplacementWithBoundaryDataIsExactOnEveryFace)
     for (const auto& s : all_sources())
     {
         SCOPED_TRACE(s.name);
-        const int nd = s.grid->dim(), nc = s.grid->num_cells(), nf = s.grid->num_faces();
         const auto cond = random_conditions(*s.grid, 17, true, false);
         const CellSystem sys(*s.grid, s.mu, cond.type);
-        const double translation[3] = {0.7, -1.3, 2.1};
-        Vec u(nd * nc), g = Vec::Zero(nd * nf);
-        for (int c = 0; c < nc; ++c)
-            for (int k = 0; k < nd; ++k) u(nd * c + k) = translation[k];
-        for (int f = 0; f < nf; ++f)
-            for (int k = 0; k < nd; ++k)
-                if (!is_internal(*s.grid, f) && cond.type[nd * f + k] == BC::Dirichlet)
-                    g(nd * f + k) = translation[k];
-        const Vec sigma = sys.sigma(u, Vec::Zero(sys.nr * nc), Vec::Zero(nc), g);
-        const Vec tau = sys.tau(u, Vec::Zero(sys.nr * nc), g);
-        const Vec ups = sys.upsilon(u, Vec::Zero(nc), g);
-        const double stress_scale = 2.1 * max_abs(sys.stress);
-        for (int f = 0; f < nf; ++f)
-        {
-            const auto N = embed(s.grid->face_normal(f));
-            const auto uxN = cross(embed(std::vector<double>(translation, translation + nd)), N);
-            const double scale = 2.1 * s.grid->face_area(f);
-            for (int k = 0; k < nd; ++k)
-                EXPECT_NEAR(sigma(nd * f + k), 0.0, 1e-12 * stress_scale) << "face " << f;
-            for (int k = 0; k < sys.nr; ++k)
-                EXPECT_NEAR(tau(sys.nr * f + k), uxN[nd == 3 ? k : 2], 1e-12 * scale)
-                    << "face " << f;
-            EXPECT_NEAR(ups(f),
-                        translation[0] * N[0] + translation[1] * N[1] +
-                            (nd == 3 ? translation[2] * N[2] : 0.0),
-                        1e-12 * scale)
-                << "face " << f;
-        }
+        expect_constant_displacement_is_exact(*s.grid, sys, cond.type);
     }
 }
 
@@ -1022,5 +1032,309 @@ TEST(TpsaProperties, ListingTheCellsInReverseOrderGivesTheSameMatricesWithCondit
                      {&a.bound_mass_displacement, &b.bound_mass_displacement}})
                 EXPECT_LE(relative_difference(*x, *y), 1e-14);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Edge cases of the boundary conditions
+// ---------------------------------------------------------------------------
+namespace
+{
+std::unique_ptr<Grid> single_cell_grid(int nd)
+{
+    auto grid = Grid::create_cartesian_grid(
+        nd, nd == 2 ? std::vector<int>{1, 1} : std::vector<int>{1, 1, 1},
+        nd == 2 ? std::vector<double>{2.0, 0.5} : std::vector<double>{2.0, 0.5, 3.0});
+    grid->compute_geometry();
+    return grid;
+}
+
+// The face of a single-cell grid on the high (or low) side in direction `axis`.
+int side_face(const Grid& grid, int axis, bool high)
+{
+    for (int f : grid.faces_of_cell(0))
+        if (std::abs(grid.face_normal(f)[axis]) > 0 &&
+            (grid.face_center(f)[axis] > grid.cell_center(0)[axis]) == high)
+            return f;
+    throw std::runtime_error("no such face");
+}
+
+bool all_finite(const Mat& m)
+{
+    return m.allFinite();
+}
+
+std::vector<const Mat*> all_matrices(const CellSystem& s)
+{
+    return {&s.stress,
+            &s.stress_rotation,
+            &s.stress_total_pressure,
+            &s.rotation_displacement,
+            &s.rotation_rotation,
+            &s.solid_mass_displacement,
+            &s.solid_mass_total_pressure,
+            &s.bound_stress,
+            &s.bound_rotation_displacement,
+            &s.bound_mass_displacement};
+}
+}  // namespace
+
+// A grid with one cell, every type combination (Dirichlet or Neumann per component, and
+// Robin in all components) on every side, Dirichlet on the other faces. The entries are
+// finite, the bound matrices of a face only use the data of that face, and for the
+// conditions that are not Robin a constant displacement is exact.
+TEST(TpsaEdgeCases, SingleCellWithEveryTypeOnEverySide)
+{
+    for (int nd : {2, 3})
+    {
+        const auto grid = single_cell_grid(nd);
+        const std::vector<double> mu{3.0};
+        ASSERT_EQ(grid->num_cells(), 1);
+        for (int axis = 0; axis < nd; ++axis)
+            for (bool high : {false, true})
+                for (int code = 0; code < (1 << nd) + 1; ++code)
+                {
+                    const int face = side_face(*grid, axis, high);
+                    SCOPED_TRACE("dimension " + std::to_string(nd) + ", axis " +
+                                 std::to_string(axis) + (high ? " high" : " low") + ", code " +
+                                 std::to_string(code));
+                    const bool robin = code == (1 << nd);
+                    std::vector<BC> type(size_t(nd) * grid->num_faces(), BC::Dirichlet);
+                    std::vector<double> weight;
+                    if (robin) weight.assign(type.size(), 0.0);
+                    for (int a = 0; a < nd; ++a)
+                    {
+                        type[nd * face + a] =
+                            robin ? BC::Robin : ((code >> a) & 1 ? BC::Neumann : BC::Dirichlet);
+                        if (robin) weight[nd * face + a] = 0.3 + 2.0 * a;
+                    }
+                    const CellSystem sys(*grid, mu, type, weight);
+                    for (const Mat* m : all_matrices(sys)) EXPECT_TRUE(all_finite(*m));
+                    for (int f = 0; f < grid->num_faces(); ++f)
+                        for (int k = 0; k < nd * grid->num_faces(); ++k)
+                        {
+                            if (k / nd == f) continue;
+                            for (int r = 0; r < nd; ++r)
+                                EXPECT_EQ(sys.bound_stress(nd * f + r, k), 0.0);
+                            for (int r = 0; r < sys.nr; ++r)
+                                EXPECT_EQ(sys.bound_rotation_displacement(sys.nr * f + r, k), 0.0);
+                            EXPECT_EQ(sys.bound_mass_displacement(f, k), 0.0);
+                        }
+                    if (!robin) expect_constant_displacement_is_exact(*grid, sys, type);
+                }
+    }
+}
+
+// One Dirichlet face, Neumann on all other boundary faces (a pure traction problem with
+// one clamped face): the stress and solid mass operators are symmetric and a constant
+// displacement is exact.
+TEST(TpsaEdgeCases, OneDirichletFaceAndNeumannElsewhere)
+{
+    for (const auto& s : all_sources())
+    {
+        SCOPED_TRACE(s.name);
+        const int nd = s.grid->dim();
+        std::vector<BC> type(size_t(nd) * s.grid->num_faces(), BC::Neumann);
+        bool first = true;
+        for (int f = 0; f < s.grid->num_faces(); ++f)
+        {
+            if (is_internal(*s.grid, f)) continue;
+            if (first)
+                for (int a = 0; a < nd; ++a) type[nd * f + a] = BC::Dirichlet;
+            first = false;
+        }
+        const CellSystem sys(*s.grid, s.mu, type);
+        for (const Mat* m : all_matrices(sys)) EXPECT_TRUE(all_finite(*m));
+        const Mat a = sys.div_u * sys.stress;
+        EXPECT_LE(relative_difference(a, a.transpose()), 1e-12);
+        const Mat m = sys.div_p * sys.solid_mass_total_pressure;
+        EXPECT_LE(relative_difference(m, m.transpose()), 1e-12);
+        expect_constant_displacement_is_exact(*s.grid, sys, type);
+    }
+}
+
+// Robin conditions on every boundary face with weight 0 are the Neumann conditions, and
+// with a very large weight the Dirichlet conditions, in all ten matrices. Weights of 1e300
+// give finite entries.
+TEST(TpsaEdgeCases, RobinOverTheWholeBoundaryApproachesNeumannAndDirichlet)
+{
+    for (const auto& s : all_sources())
+    {
+        SCOPED_TRACE(s.name);
+        const int nd = s.grid->dim();
+        const size_t n = size_t(nd) * s.grid->num_faces();
+        std::vector<BC> robin(n, BC::Robin), neumann(n, BC::Neumann), dirichlet(n, BC::Dirichlet);
+        const double mu_max = *std::max_element(s.mu.begin(), s.mu.end());
+
+        const CellSystem a(*s.grid, s.mu, neumann);
+        const CellSystem b(*s.grid, s.mu, robin, std::vector<double>(n, 0.0));
+        const auto ma = all_matrices(a), mb = all_matrices(b);
+        for (size_t i = 0; i < ma.size(); ++i)
+            EXPECT_EQ(relative_difference(*ma[i], *mb[i], 1.0), 0.0);
+
+        const CellSystem c(*s.grid, s.mu, dirichlet);
+        const CellSystem d(*s.grid, s.mu, robin, std::vector<double>(n, 1e12 * mu_max));
+        const auto mc = all_matrices(c), md = all_matrices(d);
+        for (size_t i = 0; i < mc.size(); ++i)
+        {
+            EXPECT_TRUE(all_finite(*md[i]));
+            // Entries that vanish for Dirichlet are of the order of 1e-12 for Robin; the
+            // scale is at least 1, the order of the geometric coefficients.
+            EXPECT_LE(relative_difference(*mc[i], *md[i], std::max(max_abs(*mc[i]), 1.0)), 1e-9)
+                << "matrix " << i;
+        }
+
+        // Weights near the largest double give finite entries.
+        const CellSystem e(*s.grid, s.mu, robin, std::vector<double>(n, 1e300));
+        for (const Mat* m : all_matrices(e)) EXPECT_TRUE(all_finite(*m));
+    }
+}
+
+// A contrast of 1e12 in mu between two unit cells, each next to Neumann faces: the small
+// weights of the internal face keep their relative accuracy, and the Neumann faces are finite
+// with the datum weight d = delta / (2 |k| mu) of the cell's own modulus (here delta = 1/2,
+// |k| = 1). With w_i = 2 mu_i the weights of the internal face are
+// Xi_0 = Xi~_1 = 1 / (1e12 + 1) and Xi_1 = Xi~_0 = 1e12 / (1e12 + 1).
+TEST(TpsaEdgeCases, ContrastInShearModulusNextToNeumannFaces)
+{
+    for (int nd : {2, 3})
+    {
+        SCOPED_TRACE("dimension " + std::to_string(nd));
+        auto grid = Grid::create_cartesian_grid(
+            nd, nd == 2 ? std::vector<int>{2, 1} : std::vector<int>{2, 1, 1},
+            nd == 2 ? std::vector<double>{2.0, 1.0} : std::vector<double>{2.0, 1.0, 1.0});
+        grid->compute_geometry();
+        const std::vector<double> mu{1.0, 1e12};
+        std::vector<BC> type(size_t(nd) * grid->num_faces(), BC::Dirichlet);
+        for (int f = 0; f < grid->num_faces(); ++f)
+            if (!is_internal(*grid, f))
+                for (int a = 0; a < nd; ++a) type[nd * f + a] = BC::Neumann;
+        const CellSystem sys(*grid, mu, type);
+        for (const Mat* m : all_matrices(sys)) EXPECT_TRUE(all_finite(*m));
+
+        const double small = 1.0 / (1e12 + 1.0), large = 1e12 / (1e12 + 1.0);
+        const double xi[2] = {small, large}, xi_tilde[2] = {large, small};
+        auto expect_rel = [](double actual, double expected)
+        { EXPECT_NEAR(actual, expected, 1e-14 * std::abs(expected)); };
+        for (int f = 0; f < grid->num_faces(); ++f)
+        {
+            const auto& N = grid->face_normal(f);
+            if (is_internal(*grid, f))
+            {
+                for (int c = 0; c < 2; ++c)
+                {
+                    expect_rel(sys.solid_mass_displacement(f, nd * c), N[0] * xi[c]);
+                    expect_rel(sys.stress_total_pressure(nd * f, c), N[0] * xi_tilde[c]);
+                }
+                continue;
+            }
+            const int c = grid->cells_of_face(f)[0];
+            const double s = grid->sign_of_face_cell(f, c);
+            for (int a = 0; a < nd; ++a)
+            {
+                EXPECT_EQ(sys.stress_total_pressure(nd * f + a, c), 0.0);
+                EXPECT_EQ(sys.stress(nd * f + a, nd * c + a), 0.0);
+                EXPECT_EQ(sys.bound_stress(nd * f + a, nd * f + a), s);
+                if (N[a] != 0.0)
+                    expect_rel(sys.bound_mass_displacement(f, nd * f + a), N[a] * 0.25 / mu[c]);
+            }
+        }
+    }
+}
+
+// The types on internal faces are ignored: any types there (also Robin, with zero weights or
+// with no weight vector at all) give the same ten matrices, bit for bit, as Dirichlet. With any
+// conditions on the boundary, the rows of internal faces are those of the all-Dirichlet
+// discretization.
+TEST(TpsaEdgeCases, TypesOnInternalFacesAreIgnoredAndInternalRowsDoNotDependOnConditions)
+{
+    for (const auto& s : all_sources())
+    {
+        SCOPED_TRACE(s.name);
+        const int nd = s.grid->dim(), nr = num_rotation_components(nd);
+        auto cond = random_conditions(*s.grid, 53, true, true);
+        auto noisy = cond;
+        std::mt19937 gen(7);
+        const BC types[3] = {BC::Dirichlet, BC::Neumann, BC::Robin};
+        for (int f = 0; f < s.grid->num_faces(); ++f)
+            if (is_internal(*s.grid, f))
+                for (int a = 0; a < nd; ++a) noisy.type[nd * f + a] = types[gen() % 3];
+        const CellSystem a(*s.grid, s.mu, cond.type, cond.robin_weight);
+        const CellSystem b(*s.grid, s.mu, noisy.type, noisy.robin_weight);
+        const auto ma = all_matrices(a), mb = all_matrices(b);
+        for (size_t i = 0; i < ma.size(); ++i)
+            EXPECT_EQ(relative_difference(*ma[i], *mb[i], 1.0), 0.0);
+
+        // Robin only on internal faces, and no weight vector.
+        auto plain = random_conditions(*s.grid, 59, true, false);
+        auto plain_noisy = plain;
+        for (int f = 0; f < s.grid->num_faces(); ++f)
+            if (is_internal(*s.grid, f))
+                for (int a = 0; a < nd; ++a) plain_noisy.type[nd * f + a] = BC::Robin;
+        const CellSystem c(*s.grid, s.mu, plain.type);
+        const CellSystem d(*s.grid, s.mu, plain_noisy.type);
+        const auto mc = all_matrices(c), md = all_matrices(d);
+        for (size_t i = 0; i < mc.size(); ++i)
+            EXPECT_EQ(relative_difference(*mc[i], *md[i], 1.0), 0.0);
+
+        const CellSystem dirichlet(*s.grid, s.mu);
+        // Matrix and rows per face of the seven face-cell matrices.
+        const std::vector<std::tuple<const Mat*, const Mat*, int>> rows{
+            {&a.stress, &dirichlet.stress, nd},
+            {&a.stress_rotation, &dirichlet.stress_rotation, nd},
+            {&a.stress_total_pressure, &dirichlet.stress_total_pressure, nd},
+            {&a.rotation_displacement, &dirichlet.rotation_displacement, nr},
+            {&a.rotation_rotation, &dirichlet.rotation_rotation, nr},
+            {&a.solid_mass_displacement, &dirichlet.solid_mass_displacement, 1},
+            {&a.solid_mass_total_pressure, &dirichlet.solid_mass_total_pressure, 1}};
+        for (const auto& [x, y, per_face] : rows)
+            for (int f = 0; f < s.grid->num_faces(); ++f)
+                if (is_internal(*s.grid, f))
+                    EXPECT_EQ((x->middleRows(per_face * f, per_face) -
+                               y->middleRows(per_face * f, per_face))
+                                  .cwiseAbs()
+                                  .maxCoeff(),
+                              0.0)
+                        << "face " << f;
+    }
+}
+
+// With random types per component (Dirichlet, Neumann, or Robin in all components of a
+// face), the rows of a face couple only the cells of the face and the bound matrices only
+// the data of the face; a constant displacement is exact on the faces without Robin.
+TEST(TpsaEdgeCases, RandomPerComponentConditionsKeepTheStencilsAndConsistency)
+{
+    for (const auto& s : all_sources())
+    {
+        SCOPED_TRACE(s.name);
+        const int nd = s.grid->dim(), nr = num_rotation_components(nd);
+        const auto cond = random_conditions(*s.grid, 61, true, true);
+        const CellSystem sys(*s.grid, s.mu, cond.type, cond.robin_weight);
+        const std::vector<std::tuple<const Mat*, int, int>> face_cell{
+            {&sys.stress, nd, nd},
+            {&sys.stress_rotation, nd, nr},
+            {&sys.stress_total_pressure, nd, 1},
+            {&sys.rotation_displacement, nr, nd},
+            {&sys.rotation_rotation, nr, nr},
+            {&sys.solid_mass_displacement, 1, nd},
+            {&sys.solid_mass_total_pressure, 1, 1}};
+        for (const auto& [m, row_comp, col_comp] : face_cell)
+            for (int row = 0; row < m->rows(); ++row)
+            {
+                const auto cells = s.grid->cells_of_face(row / row_comp);
+                for (int col = 0; col < m->cols(); ++col)
+                    if ((*m)(row, col) != 0.0)
+                        EXPECT_NE(std::find(cells.begin(), cells.end(), col / col_comp),
+                                  cells.end())
+                            << "row " << row << " column " << col;
+            }
+        const std::vector<std::pair<const Mat*, int>> bound{{&sys.bound_stress, nd},
+                                                            {&sys.bound_rotation_displacement, nr},
+                                                            {&sys.bound_mass_displacement, 1}};
+        for (const auto& [m, row_comp] : bound)
+            for (int row = 0; row < m->rows(); ++row)
+                for (int col = 0; col < m->cols(); ++col)
+                    if ((*m)(row, col) != 0.0) EXPECT_EQ(col / nd, row / row_comp);
+        expect_constant_displacement_is_exact(*s.grid, sys, cond.type);
     }
 }
