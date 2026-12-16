@@ -58,18 +58,21 @@ FaceCoefficients face_coefficients(double area, std::span<const double> mu,
 // Coefficients of one component of a boundary face with the condition `type`, from the face
 // area |k|, the shear modulus mu and the cell-face distance delta of its cell, with
 // w = 2 mu / delta:
-//   type       m   Xi   Xi~   t
-//   Dirichlet  w   0    1     2 |k| mu / delta
-//   Neumann    w   1    0     0
+//   type       m   Xi   Xi~   t                d              b
+//   Dirichlet  w   0    1     2 |k| mu / delta 1              t
+//   Neumann    w   1    0     0                1 / (|k| w)    1
 // The face value of the displacement component is u_k = Xi u_i + Xi~ (stress contribution
-// of r and p); t is the coefficient of the stress -t s_i u_i. The Dirichlet t has the form
-// of the internal face (eq. (A2.26)).
+// of r and p) + d g; t is the coefficient of the stress -t s_i u_i; b multiplies the datum g
+// in the stress on the face. The Dirichlet t has the form of the internal face
+// (eq. (A2.26)).
 struct BoundaryCoefficients
 {
     double transmissibility;  // t
     double xi;                // Xi, weight of the displacement of the cell
     double xi_tilde;          // Xi~, weight of rotation and pressure of the cell
     double weight;            // m, 2 mu / delta
+    double data_weight;       // d, weight of the datum in the face displacement
+    double stress_datum;      // b, coefficient of the datum in the face stress
 };
 BoundaryCoefficients boundary_coefficients(double area, double mu, double delta,
                                            BoundaryCondition type);
@@ -146,7 +149,9 @@ enum class BoundaryRule
 // Faces with two cells have entries if `internal`. A boundary face has entries as
 // `boundary` demands for its FaceTypes; then the whole block of the face is stored, also
 // the entries that are zero for the conditions of the face. With entries_per_cell = 0 the
-// matrix is empty.
+// matrix is empty. If `face_columns`, the columns are those of the face itself instead of
+// its cells: a boundary matrix, with cols_per_cell columns per face and one block (rank 0)
+// per boundary face; `internal` is then false.
 struct BlockLayout
 {
     int rows_per_face;
@@ -155,6 +160,7 @@ struct BlockLayout
     bool diagonal;
     bool internal;
     BoundaryRule boundary;
+    bool face_columns = false;
 };
 
 // Builds the CSR structure of a face matrix with the given layout. `types` has one entry
