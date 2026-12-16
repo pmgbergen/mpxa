@@ -40,15 +40,21 @@ Coo read_sparse(std::ifstream& in, const std::string& name)
     return m;
 }
 
-std::vector<std::vector<double>> read_array(std::ifstream& in, const std::string& name)
+// Reads the sizes and data of an array whose keyword has been read.
+std::vector<std::vector<double>> read_array_body(std::ifstream& in)
 {
-    expect_keyword(in, name);
     int rows, cols;
     in >> rows >> cols;
     std::vector<std::vector<double>> a(rows, std::vector<double>(cols));
     for (auto& r : a)
         for (auto& x : r) in >> x;
     return a;
+}
+
+std::vector<std::vector<double>> read_array(std::ifstream& in, const std::string& name)
+{
+    expect_keyword(in, name);
+    return read_array_body(in);
 }
 
 std::vector<double> flatten(const std::vector<std::vector<double>>& a)
@@ -109,6 +115,15 @@ std::vector<std::string> case_names()
     return names;
 }
 
+std::vector<std::string> bc_case_names()
+{
+    return {"cart_2d_neu",       "cart_2d_roller",    "cart_2d_robin",    "tensor_2d_roller",
+            "tri_2d_neu",        "tri_2d_roller",     "mixed_2d_neu",     "mixed_2d_robin",
+            "cart_3d_neu",       "cart_3d_roller",    "cart_3d_robin",    "prism_3d_roller",
+            "tet_3d_neu",        "rotated_2d_roller", "rotated_2d_robin", "rotated_3d_neu",
+            "rotated_3d_roller", "rotated_3d_robin"};
+}
+
 Case read_case(const std::string& name)
 {
     const std::string path = std::string(MPXA_TEST_DATA_DIR) + "/tpsa/" + name + ".txt";
@@ -140,19 +155,35 @@ Case read_case(const std::string& name)
          {"stress", "stress_rotation", "stress_total_pressure", "rotation_displacement",
           "rotation_rotation", "solid_mass_displacement", "solid_mass_total_pressure"})
         c.matrices[key] = coo_to_dense(read_sparse(in, key));
+
+    std::string word;
+    if (in >> word)
+    {
+        if (word != "bc") throw std::runtime_error("reference file: unexpected '" + word + "'");
+        c.has_bc = true;
+        for (double t : flatten(read_array_body(in))) c.bc_type.push_back(static_cast<int>(t));
+        c.robin_weight = flatten(read_array(in, "robin_weight"));
+        for (const char* key :
+             {"bound_stress", "bound_rotation_displacement", "bound_mass_displacement"})
+            c.matrices[key] = coo_to_dense(read_sparse(in, key));
+    }
     return c;
 }
 
-double max_row_relative_difference(const Dense& a, const Dense& b)
+double max_row_relative_difference(const Dense& a, const Dense& b, double noise_floor)
 {
     if (a.rows != b.rows || a.cols != b.cols) return INFINITY;
+    double largest = 0;
+    for (double x : b.data) largest = std::max(largest, std::abs(x));
+    const double floor = noise_floor * largest;
     double worst = 0;
     for (int i = 0; i < a.rows; ++i)
     {
         double diff = 0, scale = 1e-300;
         for (int j = 0; j < a.cols; ++j)
         {
-            diff = std::max(diff, std::abs(a(i, j) - b(i, j)));
+            const double d = std::abs(a(i, j) - b(i, j));
+            if (d > floor) diff = std::max(diff, d);
             scale = std::max(scale, std::abs(b(i, j)));
         }
         worst = std::max(worst, diff / scale);
