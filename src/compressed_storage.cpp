@@ -180,3 +180,21 @@ T CompressedDataStorage<T>::value(const int row, const int col)
     // If the column is not found, return 0.
     return 0;
 }
+
+template <typename T>
+CsrArrays<T> CompressedDataStorage<T>::release_csr()
+{
+    CsrArrays<T> arrays{m_num_rows, m_num_cols, std::move(m_row_ptr), std::move(m_col_idx),
+                        std::move(m_values)};
+    // A moved-from vector is only guaranteed to be valid; make the empty state explicit.
+    m_num_rows = 0;
+    m_num_cols = 0;
+    m_row_ptr.assign(1, 0);
+    m_col_idx.clear();
+    m_values.clear();
+    m_col_ptr.clear();
+    m_row_idx.clear();
+    m_values_csc.clear();
+    m_csc_constructed = false;
+    return arrays;
+}
