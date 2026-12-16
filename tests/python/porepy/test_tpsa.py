@@ -8,6 +8,7 @@ import scipy.sparse as sps
 
 import mpxa
 from mpxa import _mpxa
+from tpsa_cases import CASES, DIRICHLET, ROBIN, boundary_conditions_of
 
 MATRIX_KEYS = [
     "stress",
@@ -137,8 +138,11 @@ def test_matrices_share_memory_with_raw_binding(monkeypatch):
     for key in MATRIX_KEYS:
         data, indices, indptr, _ = captured[key]
         matrix = result[key]
-        for wrapped, raw in ((matrix.data, data), (matrix.indices, indices),
-                             (matrix.indptr, indptr)):
+        for wrapped, raw in (
+            (matrix.data, data),
+            (matrix.indices, indices),
+            (matrix.indptr, indptr),
+        ):
             # An empty array has no memory to share.
             assert wrapped.size == 0 or np.shares_memory(wrapped, raw), key
 
@@ -146,7 +150,6 @@ def test_matrices_share_memory_with_raw_binding(monkeypatch):
 # ---------------------------------------------------------------------------
 # Comparison with pp.Tpsa and properties of the matrices on the cases of tpsa_cases
 # ---------------------------------------------------------------------------
-from tpsa_cases import CASES, DIRICHLET, ROBIN, boundary_conditions_of  # noqa: E402
 
 DIRICHLET_KEYS = MATRIX_KEYS[:7]
 CASE_IDS = [c.name for c in CASES]
@@ -183,8 +186,8 @@ def test_matrices_equal_pp_tpsa_on_all_cases(case):
     """All entries of the seven face matrices (ten with conditions) equal PorePy's."""
     sd = case.grid
     bc = boundary_conditions_of(case)
-    # A Robin weight 0 gives an infinite coefficient 1 / alpha in PorePy, which enters as
-    # 2 |k| / (... + inf) = 0.
+    # A Robin weight 0 gives an infinite coefficient 1 / alpha in PorePy, which enters
+    # as 2 |k| / (... + inf) = 0.
     with np.errstate(divide="ignore"):
         expected = _discretize(pp.Tpsa, sd, case.mu, bc)
         actual = _discretize(mpxa.Tpsa, sd, case.mu, bc)
@@ -201,9 +204,7 @@ def test_face_rows_couple_only_the_cells_of_the_face(case):
     adjacency = sps.csr_array(abs(sd.cell_faces))
     actual = _mpxa_matrices(case)
     for key, rows, cols in PATTERNS:
-        allowed = sps.kron(
-            adjacency, np.ones((size[rows], size[cols]))
-        ).tocsr()
+        allowed = sps.kron(adjacency, np.ones((size[rows], size[cols]))).tocsr()
         pattern = (abs(actual[key]) > 0).astype(float)
         outside = pattern - pattern.multiply(allowed)
         outside.eliminate_zeros()
@@ -232,27 +233,41 @@ def test_couplings_are_adjoint_and_operators_symmetric_definite(case):
     sd = case.grid
     nr = _sizes(sd)["nr"]
     m = _mpxa_matrices(case)
-    div_u, div_r, div_p = _divergence(sd, sd.dim), _divergence(sd, nr), _divergence(sd, 1)
+    div_u, div_r, div_p = (
+        _divergence(sd, sd.dim),
+        _divergence(sd, nr),
+        _divergence(sd, 1),
+    )
 
-    scale = max(abs(m["stress_total_pressure"]).max(), abs(m["solid_mass_displacement"]).max())
+    scale = max(
+        abs(m["stress_total_pressure"]).max(), abs(m["solid_mass_displacement"]).max()
+    )
     assert (
         _relative_difference(
-            div_u @ m["stress_total_pressure"], -(div_p @ m["solid_mass_displacement"]).T, scale
+            div_u @ m["stress_total_pressure"],
+            -(div_p @ m["solid_mass_displacement"]).T,
+            scale,
         )
         <= 1e-12
     )
-    # In 3d, PorePy's rotation coupling is not adjoint where the conditions differ between
-    # the components of a face (rollers) or carry component-wise Robin weights: its filters
-    # of the conditions act per column in stress_rotation and per row in
+    # In 3d, PorePy's rotation coupling is not adjoint where the conditions differ
+    # between the components of a face (rollers) or carry component-wise Robin weights:
+    # its filters of the conditions act per column in stress_rotation and per row in
     # rotation_displacement. mpxa reproduces PorePy; the relation is checked elsewhere.
-    pp_limit = sd.dim == 3 and case.with_conditions and (
-        case.name.endswith("roller") or case.name.endswith("robin")
+    pp_limit = (
+        sd.dim == 3
+        and case.with_conditions
+        and (case.name.endswith("roller") or case.name.endswith("robin"))
     )
     if not pp_limit:
-        scale = max(abs(m["stress_rotation"]).max(), abs(m["rotation_displacement"]).max())
+        scale = max(
+            abs(m["stress_rotation"]).max(), abs(m["rotation_displacement"]).max()
+        )
         assert (
             _relative_difference(
-                div_u @ m["stress_rotation"], (div_r @ m["rotation_displacement"]).T, scale
+                div_u @ m["stress_rotation"],
+                (div_r @ m["rotation_displacement"]).T,
+                scale,
             )
             <= 1e-12
         )
@@ -271,9 +286,10 @@ def test_couplings_are_adjoint_and_operators_symmetric_definite(case):
 
 @pytest.mark.parametrize("case", CASES, ids=CASE_IDS)
 def test_constant_displacement_with_boundary_data_is_exact(case):
-    """A constant displacement u with Dirichlet data u and Neumann data 0 has zero stress,
-    the rotation flux u x N and the mass flux u . N on every face (Robin faces excepted:
-    PorePy's Robin coefficient does not keep a constant displacement stress free)."""
+    """A constant displacement u with Dirichlet data u and Neumann data 0 has zero
+    stress, the rotation flux u x N and the mass flux u . N on every face (Robin faces
+    excepted: PorePy's Robin coefficient does not keep a constant displacement stress
+    free)."""
     sd = case.grid
     nd, nf, nc = sd.dim, sd.num_faces, sd.num_cells
     m = _mpxa_matrices(case)
@@ -283,7 +299,7 @@ def test_constant_displacement_with_boundary_data_is_exact(case):
     g = data.ravel("F")
 
     sigma = (m["stress"] @ u + m["bound_stress"] @ g).reshape(nf, nd)
-    tau = (m["rotation_displacement"] @ u + m["bound_rotation_displacement"] @ g)
+    tau = m["rotation_displacement"] @ u + m["bound_rotation_displacement"] @ g
     ups = m["solid_mass_displacement"] @ u + m["bound_mass_displacement"] @ g
 
     normals = sd.face_normals[:nd].T
