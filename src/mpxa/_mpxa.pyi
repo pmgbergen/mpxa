@@ -63,4 +63,19 @@ def tpsa(
     shear_modulus: np.ndarray,
     bc_type: np.ndarray | None = None,
     robin_weight: np.ndarray | None = None,
-) -> dict[str, CsrTuple]: ...
+) -> dict[str, CsrTuple]:
+    """Two-point stress approximation of a 2d or 3d grid with geometry.
+
+    ``shear_modulus``: float64, 1d, C-contiguous, one positive value per cell, read in
+    place. ``bc_type``: int32, 1d, C-contiguous, ``dim * num_faces`` codes (Dirichlet 0,
+    Neumann 1, Robin 2), entry ``dim * f + a`` for component ``a`` of face ``f``;
+    None means Dirichlet everywhere. ``robin_weight``: float64, same layout, required
+    for Robin. Arrays of another dtype or layout raise TypeError (no silent copy),
+    wrong sizes or values ValueError.
+
+    Returns the ten matrices ``stress``, ``stress_rotation``, ``stress_total_pressure``,
+    ``rotation_displacement``, ``rotation_rotation``, ``solid_mass_displacement``,
+    ``solid_mass_total_pressure``, ``bound_stress``, ``bound_rotation_displacement`` and
+    ``bound_mass_displacement`` as CSR tuples. The output arrays are moved from C++ and
+    owned by NumPy; inputs are not kept.
+    """

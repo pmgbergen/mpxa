@@ -107,3 +107,117 @@ def test_grid_is_not_modified_by_moving_outputs():
     second = _mpxa.tpsa(grid, mu)
     for key in KEYS:
         np.testing.assert_array_equal(first[key][0], second[key][0])
+
+
+def _codes(sd: pp.Grid, code: int = 0) -> np.ndarray:
+    return np.full(sd.dim * sd.num_faces, code, dtype=np.int32)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda nc: np.ones(nc, dtype=np.float32),
+        lambda nc: np.ones(nc, dtype=np.int64),
+        lambda nc: np.ones(2 * nc)[::2],
+        lambda nc: [1.0] * nc,
+    ],
+    ids=["float32", "int64", "strided", "list"],
+)
+def test_shear_modulus_is_not_converted(make):
+    sd, grid = _grid([2, 2])
+    with pytest.raises(TypeError):
+        _mpxa.tpsa(grid, make(sd.num_cells))
+
+
+def test_conditions_and_weights_are_not_converted():
+    sd, grid = _grid([2, 2])
+    mu = np.ones(sd.num_cells)
+    with pytest.raises(TypeError):
+        _mpxa.tpsa(grid, mu, _codes(sd).astype(np.int64))
+    with pytest.raises(TypeError):
+        _mpxa.tpsa(grid, mu, _codes(sd, 2), np.ones(2 * 2 * sd.num_faces)[::2])
+    with pytest.raises(TypeError):
+        _mpxa.tpsa(grid, mu, _codes(sd, 2), np.ones(2 * sd.num_faces, np.float32))
+
+
+def test_arguments_can_be_given_by_name():
+    sd, grid = _grid([2, 2])
+    result = _mpxa.tpsa(
+        grid=grid,
+        shear_modulus=np.ones(sd.num_cells),
+        bc_type=_codes(sd),
+        robin_weight=None,
+    )
+    assert set(result) == KEYS
+
+
+@pytest.mark.parametrize("shape", [[3, 2], [2, 2, 2]])
+def test_wrong_sizes_and_shapes_are_rejected(shape):
+    sd, grid = _grid(shape)
+    nc, nf, nd = sd.num_cells, sd.num_faces, sd.dim
+    mu = np.ones(nc)
+    with pytest.raises(ValueError):
+        _mpxa.tpsa(grid, np.ones(nc + 1))
+    with pytest.raises(ValueError):
+        _mpxa.tpsa(grid, mu, np.zeros(nd * nf - 1, dtype=np.int32))
+    with pytest.raises(ValueError):
+        _mpxa.tpsa(grid, mu, _codes(sd, 2), np.ones(nd * nf - 1))
+    # Right size, wrong layout: (nd, nf) arrays are not accepted.
+    with pytest.raises(ValueError, match="one-dimensional"):
+        _mpxa.tpsa(grid, mu, _codes(sd).reshape(nd, nf))
+    with pytest.raises(ValueError, match="one-dimensional"):
+        _mpxa.tpsa(grid, mu, _codes(sd, 2), np.ones((nd, nf)))
+    with pytest.raises(ValueError, match="one-dimensional"):
+        _mpxa.tpsa(grid, np.ones((nc, 1)))
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, np.nan])
+def test_non_positive_shear_modulus_is_rejected(value):
+    sd, grid = _grid([2, 2])
+    mu = np.ones(sd.num_cells)
+    mu[1] = value
+    with pytest.raises(ValueError):
+        _mpxa.tpsa(grid, mu)
+
+
+@pytest.mark.parametrize("code", [-1, 3, 17])
+def test_unknown_codes_are_rejected(code):
+    sd, grid = _grid([2, 2])
+    codes = _codes(sd)
+    codes[sd.get_boundary_faces()[0] * sd.dim] = code
+    with pytest.raises(ValueError):
+        _mpxa.tpsa(grid, np.ones(sd.num_cells), codes)
+
+
+def test_robin_needs_non_negative_weights():
+    sd, grid = _grid([2, 2])
+    mu = np.ones(sd.num_cells)
+    codes = _codes(sd, 2)
+    with pytest.raises(ValueError):
+        _mpxa.tpsa(grid, mu, codes)
+    with pytest.raises(ValueError):
+        _mpxa.tpsa(grid, mu, codes, np.full(codes.size, -1.0))
+    with pytest.raises(ValueError):
+        _mpxa.tpsa(grid, mu, None, np.ones(codes.size))
+
+
+def test_codes_on_internal_faces_are_ignored():
+    sd, grid = _grid([3, 3])
+    mu = np.ones(sd.num_cells)
+    codes = _codes(sd)
+    expected = _mpxa.tpsa(grid, mu, codes)
+
+    internal = np.setdiff1d(np.arange(sd.num_faces), sd.get_boundary_faces())
+    garbled = codes.copy()
+    garbled[(sd.dim * internal[:, None] + np.arange(sd.dim)).ravel()] = 1
+    actual = _mpxa.tpsa(grid, mu, garbled)
+
+    for key in KEYS:
+        for a, b in zip(actual[key][:3], expected[key][:3]):
+            np.testing.assert_array_equal(a, b)
+
+
+def test_docstring_names_arguments_and_ownership():
+    doc = _mpxa.tpsa.__doc__
+    for word in ("shear_modulus", "bc_type", "robin_weight", "Ownership", "moved"):
+        assert word in doc
