@@ -1,12 +1,12 @@
 """Grids, shear moduli and boundary conditions of the TPSA comparison with PorePy.
 
 `CASES` holds 21 cases with homogeneous Dirichlet conditions on all boundary faces
-(`cart_2d`, ..., `<grid>_const`, `<grid>_contrast`) and 18 cases with Dirichlet, Neumann,
-roller and Robin conditions (`<grid>_neu`, `<grid>_roller`, `<grid>_robin`); see
-`boundary_conditions` for the sets. The grids cover Cartesian, tensor, simplex, polygonal,
-prismatic, perturbed and rotated grids, so that face normals are oblique in some cases.
-The sides of the box (x-, x+, y-, ...) are those of the unrotated grid; `rotated_*` grids
-are the Cartesian grid rotated by 30 degrees.
+(`cart_2d`, ..., `<grid>_const`, `<grid>_contrast`) and 18 cases with Dirichlet,
+Neumann, roller and Robin conditions (`<grid>_neu`, `<grid>_roller`, `<grid>_robin`);
+see `boundary_conditions` for the sets. The grids cover Cartesian, tensor, simplex,
+polygonal, prismatic, perturbed and rotated grids, so that face normals are oblique in
+some cases. The sides of the box (x-, x+, y-, ...) are those of the unrotated grid;
+`rotated_*` grids are the Cartesian grid rotated by 30 degrees.
 """
 
 from dataclasses import dataclass
@@ -105,7 +105,7 @@ def single_cell_3d() -> pp.Grid:
 
 
 def make_grids() -> dict[str, pp.Grid]:
-    """The grids of the first reference cases (log-uniform random shear modulus)."""
+    """Small grids of each type, each with a log-uniform random shear modulus."""
     return {
         "cart_2d": pp.CartGrid([3, 2], [3.0, 2.0]),
         "tensor_2d": pp.TensorGrid(
@@ -117,9 +117,10 @@ def make_grids() -> dict[str, pp.Grid]:
     }
 
 
-def make_hardening_grids() -> dict[str, pp.Grid]:
-    """Grids of all types; each is written with a constant and with a contrasting shear
-    modulus (cases `<name>_const` and `<name>_contrast`)."""
+def make_varied_grids() -> dict[str, pp.Grid]:
+    """Grids of all types, perturbed, mixed, prismatic and rotated; each is used with a
+    constant and with a contrasting shear modulus (cases `<name>_const` and
+    `<name>_contrast`)."""
     return {
         "perturbed_2d": perturb_interior_nodes(
             pp.CartGrid([4, 4], [1.0, 1.0]), 0.25, 1
@@ -145,7 +146,8 @@ def shear_modulus(num_cells: int, seed: int) -> np.ndarray:
 
 
 def contrast_shear_modulus(num_cells: int, seed: int) -> np.ndarray:
-    """Shear modulus that is 1 or 1e6 in each cell, with both values present if possible."""
+    """Shear modulus that is 1 or 1e6 in each cell, with both values present if
+    possible."""
     rng = np.random.default_rng(seed)
     mu = rng.choice([1.0, 1e6], num_cells)
     if num_cells > 1:
@@ -168,16 +170,17 @@ def side_labels(g: pp.Grid) -> dict[int, str]:
 
 
 def boundary_conditions(g: pp.Grid, bc_set: str, seed: int):
-    """Types (nd x num_faces, values DIRICHLET, NEUMANN, ROBIN, INTERNAL) and Robin weights (nd x
-    num_faces) of a condition set, from the sides of the grid (see the module docstring).
+    """Types (nd x num_faces, values DIRICHLET, NEUMANN, ROBIN, INTERNAL) and Robin
+    weights (nd x num_faces) of a condition set, from the sides of the grid (see the
+    module docstring).
 
     - neu: Dirichlet on x-, Neumann elsewhere.
     - roller: Dirichlet on x-. On y-faces Dirichlet in y, Neumann in x (and in 3d
-      Dirichlet in z, so that the tangential components of the face have different types);
-      on x+ Neumann in x, Dirichlet in the other components; on z-faces Dirichlet in z,
-      Neumann in x and y.
-    - robin: Dirichlet on x-, Robin elsewhere with weights that differ between components
-      and faces (log-uniform in [0.1, 10]), and the weights 0 on one face.
+      Dirichlet in z, so that the tangential components of the face have different
+      types); on x+ Neumann in x, Dirichlet in the other components; on z-faces
+      Dirichlet in z, Neumann in x and y.
+    - robin: Dirichlet on x-, Robin elsewhere with weights that differ between
+      components and faces (log-uniform in [0.1, 10]), and the weights 0 on one face.
     """
     nd = g.dim
     types = np.full((nd, g.num_faces), INTERNAL, dtype=int)
@@ -216,7 +219,7 @@ def make_cases() -> dict[str, tuple[pp.Grid, np.ndarray]]:
     for i, (name, g) in enumerate(make_grids().items()):
         g.compute_geometry()
         cases[name] = (g, shear_modulus(g.num_cells, seed=i))
-    for i, (name, g) in enumerate(make_hardening_grids().items()):
+    for i, (name, g) in enumerate(make_varied_grids().items()):
         g.compute_geometry()
         cases[f"{name}_const"] = (g, np.full(g.num_cells, 3.0))
         cases[f"{name}_contrast"] = (
@@ -272,17 +275,17 @@ BC_SETS = {
 
 
 def make_bc_cases() -> dict:
-    """Cases with boundary conditions: name -> (grid, shear modulus, types, Robin weights).
-    The sides of the rotated grids are those of the unrotated box. Every `roller` case in
-    3d has faces whose tangential components have different types."""
+    """Cases with boundary conditions: name -> (grid, shear modulus, types, Robin
+    weights). The sides of the rotated grids are those of the unrotated box. Every
+    `roller` case in 3d has faces whose tangential components have different types."""
     cases = {}
     for i, (grid_name, g) in enumerate(make_bc_grids().items()):
         g.compute_geometry()
         for j, bc_set in enumerate(BC_SETS[grid_name]):
             types, weights = boundary_conditions(g, bc_set, seed=10 * i + j)
             if bc_set == "robin":
-                # PorePy computes the Robin weight of the rotation as 1 - Xi, which loses
-                # accuracy when alpha << 2 mu / delta; keep the contrast moderate.
+                # PorePy computes the Robin weight of the rotation as 1 - Xi, which
+                # loses accuracy when alpha << 2 mu / delta; keep the contrast moderate.
                 mu = 10 ** np.random.default_rng(400 + i).uniform(-1, 1, g.num_cells)
             elif j % 2:
                 mu = contrast_shear_modulus(g.num_cells, seed=200 + i)
@@ -324,8 +327,8 @@ def has_mixed_tangential_face(g: pp.Grid, types: np.ndarray) -> bool:
 class Case:
     """A grid with geometry, the shear modulus per cell, and the condition type per
     component and face (nd x num_faces; `DIRICHLET`, `NEUMANN`, `ROBIN`, `INTERNAL` for
-    internal faces) with the Robin weights (nd x num_faces). `with_conditions` is False for
-    the cases with Dirichlet conditions on all boundary faces."""
+    internal faces) with the Robin weights (nd x num_faces). `with_conditions` is False
+    for the cases with Dirichlet conditions on all boundary faces."""
 
     name: str
     grid: pp.Grid
@@ -344,7 +347,11 @@ def _dirichlet_types(g: pp.Grid) -> np.ndarray:
 def make_all_cases() -> list[Case]:
     cases = []
     for name, (g, mu) in make_cases().items():
-        cases.append(Case(name, g, mu, _dirichlet_types(g), np.zeros((g.dim, g.num_faces)), False))
+        cases.append(
+            Case(
+                name, g, mu, _dirichlet_types(g), np.zeros((g.dim, g.num_faces)), False
+            )
+        )
     for name, (g, mu, types, weights) in make_bc_cases().items():
         cases.append(Case(name, g, mu, types, weights, True))
     return cases
