@@ -1,11 +1,14 @@
 """Integration of mpxa's TPSA into PorePy's three-field momentum balance model: the same
 simulation with ``pp.ad.TpsaAd`` and ``mpxa.TpsaAd`` gives the same solution, in 2d and
-3d, with and without a fracture (contact mechanics), and on a simplex grid whose cell
-centers are moved to circumcenters."""
+3d, with and without a fracture that opens or closes (contact mechanics), and on a
+simplex grid whose cell centers are moved to circumcenters."""
 
 import numpy as np
 import porepy as pp
 import pytest
+from porepy.applications.boundary_conditions.model_boundary_conditions import (
+    BoundaryConditionsMechanicsDirNorthSouth,
+)
 from porepy.applications.md_grids.model_geometries import (
     CubeDomainOrthogonalFractures,
     SquareDomainOrthogonalFractures,
@@ -15,22 +18,10 @@ from porepy.models.momentum_balance import MomentumBalance, TpsaMomentumBalanceM
 import mpxa
 
 
-class _Boundary(pp.models.momentum_balance.BoundaryConditionsMomentumBalance):
-    """Dirichlet on the north and south sides, Neumann elsewhere, with non-zero
-    displacement on the north side."""
-
-    def bc_type_mechanics(self, sd: pp.Grid) -> pp.BoundaryConditionVectorial:
-        sides = self.domain_boundary_sides(sd)
-        return pp.BoundaryConditionVectorial(sd, sides.north + sides.south, "dir")
-
-    def bc_values_displacement(self, boundary_grid: pp.BoundaryGrid) -> np.ndarray:
-        sides = self.domain_boundary_sides(boundary_grid)
-        values = np.zeros((self.nd, boundary_grid.num_cells))
-        values[1, sides.north] = 0.01
-        values[0, sides.north] = 0.005
-        if self.nd == 3:
-            values[2, sides.north] = 0.002
-        return values.ravel("F")
+class _Boundary(BoundaryConditionsMechanicsDirNorthSouth):
+    """Dirichlet on the north and south sides with the displacement ``u_north`` of the
+    parameters on the north side; the other sides are traction free. A normal component
+    of ``u_north`` opens (positive) or closes (negative) a fracture normal to y."""
 
 
 def _model_pair(geometry):
@@ -61,27 +52,59 @@ def _solve(model_class, params) -> pp.Model:
     return model
 
 
+def _u_north(nd: int, normal: float) -> list[float]:
+    return [0.005, normal] if nd == 2 else [0.005, normal, 0.002]
+
+
+# A fracture normal to y (index 1) is loaded through the north boundary: a positive
+# normal displacement opens it (interface displacement, "opening"), a negative one
+# closes it (contact traction, "closing").
 CASES = {
-    "2d": (SquareDomainOrthogonalFractures, _params(fracture_indices=[])),
-    "2d_fracture": (SquareDomainOrthogonalFractures, _params(fracture_indices=[0])),
+    "2d": (
+        SquareDomainOrthogonalFractures,
+        _params(fracture_indices=[], u_north=_u_north(2, 0.01)),
+    ),
+    "2d_opening": (
+        SquareDomainOrthogonalFractures,
+        _params(fracture_indices=[1], u_north=_u_north(2, 0.2)),
+    ),
+    "2d_closing": (
+        SquareDomainOrthogonalFractures,
+        _params(fracture_indices=[1], u_north=_u_north(2, -0.1)),
+    ),
     "3d": (
         CubeDomainOrthogonalFractures,
-        _params(fracture_indices=[], meshing_arguments={"cell_size": 0.5}),
+        _params(fracture_indices=[], u_north=_u_north(3, 0.01)),
     ),
-    "3d_fracture": (
+    "3d_opening": (
         CubeDomainOrthogonalFractures,
-        _params(fracture_indices=[0], meshing_arguments={"cell_size": 0.5}),
+        _params(fracture_indices=[1], u_north=_u_north(3, 0.2)),
+    ),
+    "3d_closing": (
+        CubeDomainOrthogonalFractures,
+        _params(fracture_indices=[1], u_north=_u_north(3, -0.1)),
     ),
     "2d_simplex_circumcenters": (
         SquareDomainOrthogonalFractures,
         _params(
             fracture_indices=[],
             grid_type="simplex",
-            meshing_arguments={"cell_size": 0.5},
-            meshing_kwargs={"circumcenter_threshold": 0.3},
+            u_north=_u_north(2, 0.01),
+            meshing_arguments={"cell_size": 0.5, "circumcenter_threshold": 0.3},
         ),
     ),
 }
+
+
+def _vertex_mean_centers(sd: pp.Grid) -> np.ndarray:
+    cell_nodes = sd.cell_nodes().tocsc()
+    indptr, indices = cell_nodes.indptr, cell_nodes.indices
+    return np.array(
+        [
+            sd.nodes[:, indices[indptr[c] : indptr[c + 1]]].mean(axis=1)
+            for c in range(sd.num_cells)
+        ]
+    ).T
 
 
 @pytest.mark.parametrize("case", list(CASES))
@@ -99,6 +122,20 @@ def test_model_solution_matches_pp_tpsa(case):
     # Meshes, and with circumcenters the moved cell centers, are the same.
     for sd_expected, sd_tested in zip(expected.mdg.subdomains(), subdomains):
         np.testing.assert_array_equal(sd_expected.cell_centers, sd_tested.cell_centers)
+
+    if case.endswith("circumcenters"):
+        sd = subdomains[0]
+        assert np.max(np.abs(sd.cell_centers - _vertex_mean_centers(sd))) > 1e-3
+
+    # The fractured cases load the fracture: interface displacement or contact traction
+    # well above round-off.
+    fractures = tested.mdg.subdomains(dim=tested.nd - 1)
+    if case.endswith("opening"):
+        jump = tested.equation_system.evaluate(tested.displacement_jump(fractures))
+        assert np.max(np.abs(jump)) > 1e-2
+    if case.endswith("closing"):
+        traction = tested.equation_system.evaluate(tested.contact_traction(fractures))
+        assert np.max(np.abs(traction)) > 1e-2
 
     # Per variable, each against the largest value of that variable.
     names = {v.name for v in expected.equation_system.variables}
