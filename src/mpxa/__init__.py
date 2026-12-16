@@ -14,7 +14,8 @@ from .porepy_bridge import (
     convert_tensor_to_mpxa,
     convert_bc_to_mpxa,
     convert_grid_to_mpxa,
+    convert_bc_vectorial_to_mpxa,
 )
 
 # Import ad modules
-from .porepy_ad_bridge import Tpfa, Mpfa, TpfaAd, MpfaAd
+from .porepy_ad_bridge import Tpfa, Mpfa, TpfaAd, MpfaAd, Tpsa, TpsaAd

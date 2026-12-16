@@ -323,3 +323,81 @@ class MpfaAd(DiscretizationAd):
         self.bound_pressure_vector_source: Callable[[], MergedOperator]
 
         wrap_discretization(self, self._discretization, nd=nd, subdomains=subdomains)
+
+
+class Tpsa(pp.Tpsa):
+    """The two-point stress approximation (TPSA) of mpxa, in place of ``pp.Tpsa``.
+
+    Reads ``fourth_order_tensor`` (only the shear modulus ``mu``) and ``bc`` (a
+    ``BoundaryConditionVectorial``) from ``data[pp.PARAMETERS][keyword]`` and writes
+    the ten matrices of ``pp.Tpsa`` (the keys of the inherited ``*_matrix_key``
+    attributes) as ``scipy.sparse.csr_matrix`` into
+    ``data[pp.DISCRETIZATION_MATRICES][keyword]``. The four matrices that reconstruct
+    the displacement trace on boundary faces are not computed.
+
+    A 2d grid is used as given (x and y components of the face normals), as in
+    ``pp.Tpsa``; it is not rotated into the xy plane.
+
+    The matrices wrap the arrays returned by ``_mpxa.tpsa`` without copying.
+    """
+
+    def discretize(self, sd: pp.Grid, data: dict) -> None:
+        if sd.dim not in (2, 3):
+            raise ValueError(f"Tpsa needs a 2d or 3d grid, got a {sd.dim}d grid")
+        parameters = data[pp.PARAMETERS][self.keyword]
+        mu = np.ascontiguousarray(parameters["fourth_order_tensor"].mu, dtype=float)
+        bc_type, robin_weight = mpxa.convert_bc_vectorial_to_mpxa(
+            parameters["bc"], sd.dim
+        )
+
+        matrices = _mpxa.tpsa(
+            mpxa.convert_grid_to_mpxa(sd), mu, bc_type, robin_weight
+        )
+
+        keys = {
+            "stress": self.stress_displacement_matrix_key,
+            "stress_rotation": self.stress_rotation_matrix_key,
+            "stress_total_pressure": self.stress_total_pressure_matrix_key,
+            "rotation_displacement": self.rotation_displacement_matrix_key,
+            "rotation_rotation": self.rotation_rotation_matrix_key,
+            "solid_mass_displacement": self.mass_displacement_matrix_key,
+            "solid_mass_total_pressure": self.mass_total_pressure_matrix_key,
+            "bound_stress": self.bound_stress_matrix_key,
+            "bound_rotation_displacement": self.bound_rotation_displacement_matrix_key,
+            "bound_mass_displacement": self.bound_mass_displacement_matrix_key,
+        }
+        matrix_dictionary = data[pp.DISCRETIZATION_MATRICES][self.keyword]
+        for name, (values, indices, indptr, shape) in matrices.items():
+            matrix_dictionary[keys[name]] = sps.csr_matrix(
+                (values, indices, indptr), shape=shape
+            )
+
+
+class TpsaAd(pp.ad.TpsaAd):
+    """``pp.ad.TpsaAd`` with mpxa's ``Tpsa`` as the discretization.
+
+    Subclasses ``pp.ad.TpsaAd`` because PorePy models test
+    ``isinstance(self.stress_discretization(sd), pp.ad.TpsaAd)``. Does not call the
+    parent's ``__init__``, which would build and wrap a ``pp.Tpsa``; sets the same
+    attributes. In a model, override ``stress_discretization`` to return
+    ``mpxa.TpsaAd(self.stress_keyword, subdomains, self.nd)``.
+    """
+
+    def __init__(self, keyword: str, subdomains: list[pp.Grid], nd: int) -> None:
+        self.subdomains = subdomains
+        self._discretization = Tpsa(keyword)
+        self._name = "Tpsa"
+        self.keyword = keyword
+
+        self.stress_displacement: Callable[[], MergedOperator]
+        self.bound_stress: Callable[[], MergedOperator]
+        self.stress_rotation: Callable[[], MergedOperator]
+        self.stress_total_pressure: Callable[[], MergedOperator]
+        self.rotation_displacement: Callable[[], MergedOperator]
+        self.rotation_rotation: Callable[[], MergedOperator]
+        self.bound_rotation_displacement: Callable[[], MergedOperator]
+        self.mass_total_pressure: Callable[[], MergedOperator]
+        self.mass_displacement: Callable[[], MergedOperator]
+        self.bound_mass_displacement: Callable[[], MergedOperator]
+
+        wrap_discretization(self, self._discretization, nd=nd, subdomains=subdomains)
