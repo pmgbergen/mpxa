@@ -328,22 +328,68 @@ class MpfaAd(DiscretizationAd):
 class Tpsa(pp.Tpsa):
     """The two-point stress approximation (TPSA) of mpxa, in place of ``pp.Tpsa``.
 
-    Reads ``fourth_order_tensor`` (only the shear modulus ``mu``) and ``bc`` (a
-    ``BoundaryConditionVectorial``) from ``data[pp.PARAMETERS][keyword]`` and writes
-    the ten matrices of ``pp.Tpsa`` (the keys of the inherited ``*_matrix_key``
-    attributes) as ``scipy.sparse.csr_matrix`` into
-    ``data[pp.DISCRETIZATION_MATRICES][keyword]``. The four matrices that reconstruct
-    the displacement trace on boundary faces are not computed.
+    Use it wherever ``pp.Tpsa`` is used, for example ``mpxa.Tpsa("mechanics")``; it
+    subclasses ``pp.Tpsa``, so ``ndof``, the row and column entities and the matrix
+    keys are PorePy's.
 
-    A 2d grid is used as given (x and y components of the face normals), as in
-    ``pp.Tpsa``; it is not rotated into the xy plane.
+    Reads from ``data[pp.PARAMETERS][keyword]``:
+        - ``fourth_order_tensor``: only the shear modulus ``mu`` (one positive value per
+          cell) is used, as in ``pp.Tpsa``.
+        - ``bc``: a ``pp.BoundaryConditionVectorial``. Dirichlet, Neumann and Robin per
+          face and component; see ``convert_bc_vectorial_to_mpxa``.
 
-    The matrices wrap the arrays returned by ``_mpxa.tpsa`` without copying.
+    Writes to ``data[pp.DISCRETIZATION_MATRICES][keyword]``, under the keys of the
+    inherited ``*_matrix_key`` attributes, ten ``scipy.sparse.csr_matrix``:
+    ``stress``, ``stress_rotation``, ``stress_total_pressure``,
+    ``rotation_displacement``, ``rotation_rotation``, ``mass_displacement``,
+    ``mass_total_pressure``, ``bound_stress``, ``bound_rotation_displacement`` and
+    ``bound_mass_displacement``, with the shapes of ``pp.Tpsa``. Matrices from an
+    earlier call under the same keys are replaced, not modified, so references to them
+    stay valid.
+
+    Not computed: the four matrices that reconstruct the displacement trace on boundary
+    faces (``bound_displacement_cell``, ``bound_displacement_face``,
+    ``bound_displacement_rotation_cell``, ``bound_displacement_solid_pressure_cell``).
+    ``pp.ad.TpsaAd``, and so the PorePy models, do not use them.
+
+    Grids: 2d and 3d. A 2d grid is used as given (the x and y components of normals,
+    centers and areas), as in ``pp.Tpsa``; it is not rotated into the xy plane.
+
+    Raises:
+        NotImplementedError: For a grid that is not 2d or 3d (as ``pp.Tpsa.ndof``), and
+            as ``pp.Tpsa.discretize`` for a basis that is not the identity, a Robin
+            weight that is not diagonal, or Robin mixed with Dirichlet or Neumann on a
+            face.
+        ValueError: From the C++ checks, for example a non-positive shear modulus,
+            negative Robin weights or a wrong number of cells.
+
+    Known limits, reproduced from ``pp.Tpsa`` so that the two agree to round-off
+    (PorePy issues gh-1868, gh-1869 and gh-1870):
+        - A face with different types in its tangential components in 3d (for example
+          Dirichlet and Neumann) gives rotation entries that do not reproduce a linear
+          displacement exactly (gh-1868).
+        - Robin conditions are PorePy's own: a constant displacement is not stress free
+          (gh-1869).
+        - Mixed conditions on faces that are not aligned with a coordinate axis have the
+          same inconsistency in the rotation entries (gh-1870).
+        Pure Neumann problems are discretized without complaint; the singular system is
+        the caller's concern.
+
+    Memory: the grid geometry is copied into mpxa's grid object on every call; the
+    shear modulus and Robin weights are read in place; the boundary condition codes are
+    copied (4 bytes per face and component); the output arrays are moved from C++ to
+    NumPy and wrapped by the SciPy matrices without copies.
     """
 
     def discretize(self, sd: pp.Grid, data: dict) -> None:
+        """Discretize ``sd`` and store the ten matrices; see the class documentation.
+
+        Args:
+            sd: A 2d or 3d grid with geometry computed.
+            data: Data dictionary with the parameters and the matrix dictionary.
+        """
         if sd.dim not in (2, 3):
-            raise ValueError(f"Tpsa needs a 2d or 3d grid, got a {sd.dim}d grid")
+            raise NotImplementedError("Tpsa is only implemented for 2d and 3d grids.")
         parameters = data[pp.PARAMETERS][self.keyword]
         mu = np.ascontiguousarray(parameters["fourth_order_tensor"].mu, dtype=float)
         bc_type, robin_weight = mpxa.convert_bc_vectorial_to_mpxa(
@@ -380,7 +426,24 @@ class TpsaAd(pp.ad.TpsaAd):
     ``isinstance(self.stress_discretization(sd), pp.ad.TpsaAd)``. Does not call the
     parent's ``__init__``, which would build and wrap a ``pp.Tpsa``; sets the same
     attributes. In a model, override ``stress_discretization`` to return
-    ``mpxa.TpsaAd(self.stress_keyword, subdomains, self.nd)``.
+    ``mpxa.TpsaAd(self.stress_keyword, subdomains, self.nd)``, for example in a class
+    mixed into ``TpsaMomentumBalanceMixin``::
+
+        class Model(TpsaMomentumBalanceMixin, MomentumBalance):
+            def stress_discretization(self, subdomains):
+                return mpxa.TpsaAd(self.stress_keyword, subdomains, self.nd)
+
+    The operators (``stress_displacement``, ``bound_stress``, ``stress_rotation``,
+    ``stress_total_pressure``, ``rotation_displacement``, ``rotation_rotation``,
+    ``bound_rotation_displacement``, ``mass_total_pressure``, ``mass_displacement`` and
+    ``bound_mass_displacement``) are those of ``pp.ad.TpsaAd``; they wrap the matrices
+    written by ``mpxa.Tpsa``. The four displacement-trace reconstruction matrices are
+    not available, which no PorePy model needs.
+
+    Args:
+        keyword: Parameter and discretization keyword.
+        subdomains: Subdomains the operators act on.
+        nd: Dimension of the model (the ambient dimension).
     """
 
     def __init__(self, keyword: str, subdomains: list[pp.Grid], nd: int) -> None:
