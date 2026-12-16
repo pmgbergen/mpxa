@@ -27,6 +27,14 @@ std::vector<std::pair<std::string, std::shared_ptr<CompressedDataStorage<double>
             {"solid_mass_total_pressure", d.solid_mass_total_pressure}};
 }
 
+std::vector<std::pair<std::string, std::shared_ptr<CompressedDataStorage<double>>>> bound_blocks(
+    const TpsaDiscretization& d)
+{
+    return {{"bound_stress", d.bound_stress},
+            {"bound_rotation_displacement", d.bound_rotation_displacement},
+            {"bound_mass_displacement", d.bound_mass_displacement}};
+}
+
 // The face shared by two cells.
 int internal_face(const Grid& grid)
 {
@@ -517,12 +525,12 @@ TEST(Tpsa, RejectsFaceWithMoreThanTwoCells)
 namespace
 {
 using BC = BoundaryCondition;
-constexpr BC D = BC::Dirichlet, N = BC::Neumann;
+constexpr BC D = BC::Dirichlet, N = BC::Neumann, R = BC::Robin;
 }  // namespace
 
 // Coefficients of one component (area 2, mu 3, delta 1/2, so w = 2 mu / delta = 12):
-//   Dirichlet: t = 2 * 2 * 3 / (1/2) = 24, Xi = 0, Xi~ = 1, m = 12;
-//   Neumann:   t = 0, Xi = 1, Xi~ = 0, m = 12.
+//   Dirichlet: t = 2 * 2 * 3 / (1/2) = 24, Xi = 0, Xi~ = 1, m = 12, d = 1, b = t;
+//   Neumann:   t = 0, Xi = 1, Xi~ = 0, m = 12, d = 1 / (2 * 12), b = 1.
 TEST(TpsaDetail, BoundaryCoefficientsHandValues)
 {
     using tpsa_detail::boundary_coefficients;
@@ -531,12 +539,16 @@ TEST(TpsaDetail, BoundaryCoefficientsHandValues)
     EXPECT_EQ(dir.xi, 0.0);
     EXPECT_EQ(dir.xi_tilde, 1.0);
     EXPECT_EQ(dir.weight, 12.0);
+    EXPECT_EQ(dir.data_weight, 1.0);
+    EXPECT_EQ(dir.stress_datum, 24.0);
 
     const auto neu = boundary_coefficients(2, 3, 0.5, N);
     EXPECT_EQ(neu.transmissibility, 0.0);
     EXPECT_EQ(neu.xi, 1.0);
     EXPECT_EQ(neu.xi_tilde, 0.0);
     EXPECT_EQ(neu.weight, 12.0);
+    EXPECT_NEAR(neu.data_weight, 1.0 / 24, 1e-16);
+    EXPECT_EQ(neu.stress_datum, 1.0);
 }
 
 TEST(TpsaDetail, ClosestComponentTakesFirstOnTies)
@@ -611,19 +623,40 @@ TEST(Tpsa, AllDirichletOverloadsAgreeBitwise)
             EXPECT_EQ(ba[k].second->col_idx(), bb[k].second->col_idx()) << ba[k].first;
             EXPECT_EQ(ba[k].second->data(), bb[k].second->data()) << ba[k].first;
         }
+        // Dirichlet data: bound_stress equals the transmissibility, minus the sign.
+        const auto stress = to_dense(*a.stress), bound = to_dense(*a.bound_stress);
+        for (int f = 0; f < grid->num_faces(); ++f)
+            if (grid->cells_of_face(f).size() == 1)
+            {
+                const int c = grid->cells_of_face(f)[0];
+                for (int k = 0; k < nd; ++k)
+                    EXPECT_EQ(bound(nd * f + k, nd * f + k), -stress(nd * f + k, nd * c + k));
+            }
     }
 }
 
-// Robin conditions are not available.
-TEST(Tpsa, RejectsRobinConditions)
+TEST(Tpsa, ShapesOfBoundaryMatrices)
 {
-    auto grid = cartesian(2, {2, 1});
-    const std::vector<double> mu{1.0, 1.0};
-    int boundary = -1;
-    for (int f = 0; f < grid->num_faces(); ++f)
-        if (grid->cells_of_face(f).size() == 1) boundary = f;
-    std::vector<BC> bc(2 * grid->num_faces(), D);
-    bc[2 * boundary] = bc[2 * boundary + 1] = BC::Robin;
-    EXPECT_THROW(tpsa(*grid, mu, bc), std::invalid_argument);
-    EXPECT_THROW(tpsa(*grid, mu, std::vector<BC>(bc.size() - 1, D)), std::invalid_argument);
+    for (int nd : {2, 3})
+    {
+        auto grid = nd == 2 ? cartesian(2, {3, 2}) : cartesian(3, {2, 2, 2});
+        const int nr = nd == 3 ? 3 : 1, F = grid->num_faces();
+        const auto d = tpsa(*grid, std::vector<double>(grid->num_cells(), 1.0));
+        const std::vector<std::pair<int, int>> shapes{
+            {nd * F, nd * F}, {nr * F, nd * F}, {F, nd * F}};
+        int i = 0;
+        for (const auto& [name, m] : bound_blocks(d))
+        {
+            SCOPED_TRACE(name);
+            EXPECT_EQ(m->num_rows(), shapes[i].first);
+            EXPECT_EQ(m->num_cols(), shapes[i].second);
+            const auto& ptr = m->row_ptr();
+            const auto& col = m->col_idx();
+            ASSERT_EQ(static_cast<int>(ptr.size()), m->num_rows() + 1);
+            EXPECT_EQ(ptr.back(), static_cast<int>(col.size()));
+            for (int r = 0; r < m->num_rows(); ++r)
+                for (int k = ptr[r] + 1; k < ptr[r + 1]; ++k) EXPECT_LT(col[k - 1], col[k]);
+            ++i;
+        }
+    }
 }

@@ -20,7 +20,8 @@
 // Boundary faces follow the implementation of PorePy's `Tpsa` (eq. (A2.25)-(A2.28) with the
 // per-component treatment of the conditions given there): a Dirichlet or Neumann condition
 // per component enters through the coefficients of boundary_coefficients(), and the entries
-// of the face are those of the table in discr.h.
+// of the face are those of the table in discr.h. The boundary data are multiplied by the
+// three bound_* matrices.
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -95,10 +96,10 @@ BoundaryCoefficients boundary_coefficients(double area, double mu, double delta,
         case BoundaryCondition::Dirichlet:
         {
             const double t = 2 * area * mu / delta;
-            return {t, 0, 1, w};
+            return {t, 0, 1, w, 1, t};
         }
         case BoundaryCondition::Neumann:
-            return {0, 1, 0, w};
+            return {0, 1, 0, w, 1 / (area * w), 1};
         case BoundaryCondition::Robin:
             break;
     }
@@ -192,7 +193,8 @@ CsrPattern build_pattern(const Grid& grid, const BlockLayout& layout,
     if (static_cast<int>(types.size()) != grid.num_faces())
         throw std::invalid_argument("tpsa: one set of face types per face is required");
     const long long num_rows = static_cast<long long>(layout.rows_per_face) * grid.num_faces();
-    const long long num_cols = static_cast<long long>(layout.cols_per_cell) * grid.num_cells();
+    const long long num_cols = static_cast<long long>(layout.cols_per_cell) *
+                               (layout.face_columns ? grid.num_faces() : grid.num_cells());
     if (num_rows > INT_MAX || num_cols > INT_MAX)
         throw std::overflow_error("tpsa: matrix dimension exceeds the int range");
 
@@ -224,7 +226,8 @@ CsrPattern build_pattern(const Grid& grid, const BlockLayout& layout,
         {
             for (int s = 0; s < cells_per_row[f]; ++s)
                 for (int b = 0; b < layout.entries_per_cell; ++b)
-                    pattern.col_idx.push_back(layout.cols_per_cell * cells[s] +
+                    pattern.col_idx.push_back(layout.cols_per_cell *
+                                                  (layout.face_columns ? f : cells[s]) +
                                               (layout.diagonal ? a : b));
             pattern.row_ptr[layout.rows_per_face * f + a + 1] =
                 static_cast<int>(pattern.col_idx.size());
@@ -262,7 +265,8 @@ struct FaceMatrix
     std::shared_ptr<CompressedDataStorage<double>> to_storage(const Grid& grid)
     {
         return std::make_shared<CompressedDataStorage<double>>(
-            layout.rows_per_face * grid.num_faces(), layout.cols_per_cell * grid.num_cells(),
+            layout.rows_per_face * grid.num_faces(),
+            layout.cols_per_cell * (layout.face_columns ? grid.num_faces() : grid.num_cells()),
             std::move(pattern.row_ptr), std::move(pattern.col_idx), std::move(values));
     }
 };
@@ -279,10 +283,11 @@ bool stored(const FaceMatrix& matrix, int face)
 struct Matrices
 {
     FaceMatrix stress, stress_rotation, stress_total_pressure, rotation_displacement,
-        rotation_rotation, mass_displacement, mass_total_pressure;
+        rotation_rotation, mass_displacement, mass_total_pressure, bound_stress,
+        bound_rotation_displacement, bound_mass_displacement;
 
-    // Layouts: {rows per face, columns per cell, entries per cell, diagonal, internal faces,
-    // boundary rule}.
+    // Layouts: {rows per face, columns per cell (face), entries per cell, diagonal, internal
+    // faces, boundary rule, columns of the face}.
     Matrices(const Grid& grid, std::span<const FaceTypes> types)
         : stress(grid, {nd(grid), nd(grid), 1, true, true, Rule::UnlessAllNeumann}, types),
           stress_rotation(grid, {nd(grid), nr(grid), nr(grid), false, true, Rule::UnlessAllNeumann},
@@ -294,7 +299,12 @@ struct Matrices
               grid, {nr(grid), nr(grid), nr(grid), false, false, Rule::UnlessAllDirichlet}, types),
           mass_displacement(grid, {1, nd(grid), nd(grid), false, true, Rule::UnlessAllDirichlet},
                             types),
-          mass_total_pressure(grid, {1, 1, 1, false, true, Rule::Always}, types)
+          mass_total_pressure(grid, {1, 1, 1, false, true, Rule::Always}, types),
+          bound_stress(grid, {nd(grid), nd(grid), 1, true, false, Rule::Always, true}, types),
+          bound_rotation_displacement(
+              grid, {nr(grid), nd(grid), nd(grid), false, false, Rule::Always, true}, types),
+          bound_mass_displacement(grid, {1, nd(grid), nd(grid), false, false, Rule::Always, true},
+                                  types)
     {
     }
 
@@ -358,6 +368,16 @@ void write_boundary_face(const Grid& grid, int f, double mu, const RotationBlock
             for (int b = 0; b < nd; ++b)
                 m.rotation_displacement.at(f, a, 0, b) =
                     -rot.rotation_displacement[a * nd + b] * coef[b].xi;
+    }
+
+    // Boundary data g (columns of the face): stress s b g, rotation -Rd d g, solid mass N d g.
+    for (int a = 0; a < nd; ++a) m.bound_stress.at(f, a, 0, 0) = sign * coef[a].stress_datum;
+    for (int b = 0; b < nd; ++b)
+    {
+        m.bound_mass_displacement.at(f, 0, 0, b) = normal[b] * coef[b].data_weight;
+        for (int a = 0; a < nr; ++a)
+            m.bound_rotation_displacement.at(f, a, 0, b) =
+                -rot.rotation_displacement[a * nd + b] * coef[b].data_weight;
     }
 }
 
@@ -458,5 +478,8 @@ TpsaDiscretization tpsa(const Grid& grid, std::span<const double> shear_modulus,
     out.rotation_rotation = m.rotation_rotation.to_storage(grid);
     out.solid_mass_displacement = m.mass_displacement.to_storage(grid);
     out.solid_mass_total_pressure = m.mass_total_pressure.to_storage(grid);
+    out.bound_stress = m.bound_stress.to_storage(grid);
+    out.bound_rotation_displacement = m.bound_rotation_displacement.to_storage(grid);
+    out.bound_mass_displacement = m.bound_mass_displacement.to_storage(grid);
     return out;
 }

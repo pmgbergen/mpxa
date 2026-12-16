@@ -39,13 +39,16 @@ ScalarDiscretization mpfa(const Grid& grid, const SecondOrderTensor& tensor,
 // grid (length equal to the face area). All matrices are CSR.
 struct TpsaDiscretization
 {
-    std::shared_ptr<CompressedDataStorage<double>> stress;                     // nd*F x nd*C
-    std::shared_ptr<CompressedDataStorage<double>> stress_rotation;            // nd*F x nr*C
-    std::shared_ptr<CompressedDataStorage<double>> stress_total_pressure;      // nd*F x C
-    std::shared_ptr<CompressedDataStorage<double>> rotation_displacement;      // nr*F x nd*C
-    std::shared_ptr<CompressedDataStorage<double>> rotation_rotation;          // nr*F x nr*C
-    std::shared_ptr<CompressedDataStorage<double>> solid_mass_displacement;    // F x nd*C
-    std::shared_ptr<CompressedDataStorage<double>> solid_mass_total_pressure;  // F x C
+    std::shared_ptr<CompressedDataStorage<double>> stress;                       // nd*F x nd*C
+    std::shared_ptr<CompressedDataStorage<double>> stress_rotation;              // nd*F x nr*C
+    std::shared_ptr<CompressedDataStorage<double>> stress_total_pressure;        // nd*F x C
+    std::shared_ptr<CompressedDataStorage<double>> rotation_displacement;        // nr*F x nd*C
+    std::shared_ptr<CompressedDataStorage<double>> rotation_rotation;            // nr*F x nr*C
+    std::shared_ptr<CompressedDataStorage<double>> solid_mass_displacement;      // F x nd*C
+    std::shared_ptr<CompressedDataStorage<double>> solid_mass_total_pressure;    // F x C
+    std::shared_ptr<CompressedDataStorage<double>> bound_stress;                 // nd*F x nd*F
+    std::shared_ptr<CompressedDataStorage<double>> bound_rotation_displacement;  // nr*F x nd*F
+    std::shared_ptr<CompressedDataStorage<double>> bound_mass_displacement;      // F x nd*F
 };
 
 // Two-point stress approximation of Nordbotten and Keilegavlen, CAMWA 197 (2025) 259-294,
@@ -57,8 +60,9 @@ struct TpsaDiscretization
 // Boundary conditions for the displacement, one per boundary face and component a in the
 // global coordinate directions, at nd * f + a in `bc_type` (entries of internal faces are
 // ignored); different components of a face may have different types:
-//   Dirichlet  u_a = 0,
-//   Neumann    (sigma n)_a = 0 with n the outward normal.
+//   Dirichlet  u_a = g_a,
+//   Neumann    (sigma n)_a = g_a with n the outward normal, integrated over the face (a force).
+// The data g, at nd * f + a, enter through the bound_* matrices.
 //
 // The boundary treatment reproduces PorePy's `Tpsa` (version 1.14), including its limits: the
 // rotation entries of a face with different types in its tangential components, and of a
@@ -68,16 +72,18 @@ struct TpsaDiscretization
 // is the caller's concern). See records/notes/tpsa.md.
 //
 // The face stress, rotation flux and solid mass flux of eq. (3.7), (3.8), (1.15) are
-//   sigma = stress u + stress_rotation r + stress_total_pressure p,
-//   tau   = rotation_displacement u + rotation_rotation r,
-//   ups   = solid_mass_displacement u + solid_mass_total_pressure p,
-// and the cell system (3.9) is obtained by adding the divergence of these fluxes and the cell terms
-// -|w| mu^-1 r and -|w| lambda^-1 p, which depend on cell volumes and the Lame parameter lambda and
-// are left to the caller. Every matrix couples a face only to the cells of that face. The sparsity
-// pattern depends on the topology and on which types occur on a boundary face (all matrices store
-// whole blocks per face; a matrix has no block on a face where it is zero for the types of the
-// face), not on the values. Throws std::invalid_argument for a wrong size, a non-positive or
-// non-finite shear modulus or a Robin condition, and std::runtime_error for a face at zero distance
+//   sigma = stress u + stress_rotation r + stress_total_pressure p + bound_stress g,
+//   tau   = rotation_displacement u + rotation_rotation r + bound_rotation_displacement g,
+//   ups   = solid_mass_displacement u + solid_mass_total_pressure p + bound_mass_displacement g,
+// where g holds the boundary data of the faces (zero on internal faces), and the cell system
+// (3.9) is obtained by adding the divergence of these fluxes and the cell terms -|w| mu^-1 r
+// and -|w| lambda^-1 p, which depend on cell volumes and the Lame parameter lambda and are
+// left to the caller. Every matrix couples a face only to the cells of that face (the
+// bound_* matrices only to the data of the face itself). The sparsity pattern depends on the
+// topology and on which types occur on a boundary face (all matrices store whole blocks per
+// face; a matrix has no block on a face where it is zero for the types of the face), not on
+// the values. Throws std::invalid_argument for a wrong size, a non-positive or non-finite
+// shear modulus or a Robin condition, and std::runtime_error for a face at zero distance
 // from a cell centre.
 TpsaDiscretization tpsa(const Grid& grid, std::span<const double> shear_modulus,
                         std::span<const BoundaryCondition> bc_type);
