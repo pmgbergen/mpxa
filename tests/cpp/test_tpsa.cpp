@@ -564,6 +564,85 @@ namespace
 {
 using BC = BoundaryCondition;
 constexpr BC D = BC::Dirichlet, N = BC::Neumann, R = BC::Robin;
+
+// Conditions of every face and component: `types` on the boundary face `face`, Dirichlet
+// elsewhere.
+std::vector<BC> conditions_on_face(const Grid& grid, int face, std::vector<BC> types)
+{
+    const int nd = grid.dim();
+    std::vector<BC> bc(size_t(nd) * grid.num_faces(), D);
+    for (int a = 0; a < nd; ++a) bc[nd * face + a] = types[a];
+    return bc;
+}
+
+// The face of a single-cell grid on the high (or low) side in direction `axis`.
+int face_on_side(const Grid& grid, int axis, bool high)
+{
+    for (int f : grid.faces_of_cell(0))
+        if ((grid.face_center(f)[axis] > grid.cell_center(0)[axis]) == high &&
+            std::abs(grid.face_normal(f)[axis]) > 0)
+            return f;
+    throw std::runtime_error("no such face");
+}
+
+// The entries of the rows of one face in all ten matrices of a single-cell grid, row-major
+// blocks as in the matrix (rows of the face x columns of the cell, or of the face for the
+// boundary matrices): the stress is the diagonal of an nd x nd block.
+struct FaceBlocks
+{
+    std::vector<double> stress, stress_rotation, stress_total_pressure, rotation_displacement,
+        rotation_rotation, mass_displacement, mass_total_pressure, bound_stress,
+        bound_rotation_displacement, bound_mass_displacement;
+};
+
+// Compares the rows of `face` of `m` (columns [col0, col0 + cols)) with `expected` to 1e-14
+// relative to the largest expected entry (or 1); all other columns must be zero.
+void expect_rows(const Dense& m, int rows_per_face, int face, int col0, int cols,
+                 const std::vector<double>& expected, const std::string& name)
+{
+    SCOPED_TRACE(name);
+    ASSERT_EQ(expected.size(), size_t(rows_per_face) * cols);
+    double scale = 1.0;
+    for (double x : expected) scale = std::max(scale, std::abs(x));
+    for (int a = 0; a < rows_per_face; ++a)
+        for (int j = 0; j < m.cols; ++j)
+        {
+            const bool inside = j >= col0 && j < col0 + cols;
+            const double want = inside ? expected[a * cols + (j - col0)] : 0.0;
+            EXPECT_NEAR(m(rows_per_face * face + a, j), want, 1e-14 * scale)
+                << "row " << a << ", column " << j;
+        }
+}
+
+void expect_face(const Grid& grid, const TpsaDiscretization& d, int face, const FaceBlocks& e)
+{
+    const int nd = grid.dim(), nr = nd == 3 ? 3 : 1;
+    expect_rows(to_dense(*d.stress), nd, face, 0, nd, e.stress, "stress");
+    expect_rows(to_dense(*d.stress_rotation), nd, face, 0, nr, e.stress_rotation,
+                "stress_rotation");
+    expect_rows(to_dense(*d.stress_total_pressure), nd, face, 0, 1, e.stress_total_pressure,
+                "stress_total_pressure");
+    expect_rows(to_dense(*d.rotation_displacement), nr, face, 0, nd, e.rotation_displacement,
+                "rotation_displacement");
+    expect_rows(to_dense(*d.rotation_rotation), nr, face, 0, nr, e.rotation_rotation,
+                "rotation_rotation");
+    expect_rows(to_dense(*d.solid_mass_displacement), 1, face, 0, nd, e.mass_displacement,
+                "solid_mass_displacement");
+    expect_rows(to_dense(*d.solid_mass_total_pressure), 1, face, 0, 1, e.mass_total_pressure,
+                "solid_mass_total_pressure");
+    expect_rows(to_dense(*d.bound_stress), nd, face, nd * face, nd, e.bound_stress, "bound_stress");
+    expect_rows(to_dense(*d.bound_rotation_displacement), nr, face, nd * face, nd,
+                e.bound_rotation_displacement, "bound_rotation_displacement");
+    expect_rows(to_dense(*d.bound_mass_displacement), 1, face, nd * face, nd,
+                e.bound_mass_displacement, "bound_mass_displacement");
+}
+
+std::unique_ptr<Grid> single_cell(std::vector<int> n, std::vector<double> size)
+{
+    auto grid = Grid::create_cartesian_grid(int(n.size()), n, size);
+    grid->compute_geometry();
+    return grid;
+}
 }  // namespace
 
 // Coefficients of one component (area 2, mu 3, delta 1/2, so w = 2 mu / delta = 12):
@@ -599,6 +678,42 @@ TEST(TpsaDetail, BoundaryCoefficientsHandValues)
     EXPECT_NEAR(rob.stress_datum, 2.0 / 3 + 12, 1e-14);
 }
 
+TEST(TpsaDetail, RobinWithZeroWeightIsNeumannBitwise)
+{
+    using tpsa_detail::boundary_coefficients;
+    for (double mu : {1e-12, 0.3, 7.0, 1e12})
+    {
+        const auto neu = boundary_coefficients(0.7, mu, 0.45, N, 0);
+        const auto rob = boundary_coefficients(0.7, mu, 0.45, R, 0.0);
+        EXPECT_EQ(rob.transmissibility, neu.transmissibility);
+        EXPECT_EQ(rob.xi, neu.xi);
+        EXPECT_EQ(rob.xi_tilde, neu.xi_tilde);
+        EXPECT_EQ(rob.weight, neu.weight);
+        EXPECT_EQ(rob.data_weight, neu.data_weight);
+        EXPECT_EQ(rob.stress_datum, neu.stress_datum);
+    }
+}
+
+TEST(TpsaDetail, BoundaryCoefficientsStayFinite)
+{
+    using tpsa_detail::boundary_coefficients;
+    // Large Robin weights approach Dirichlet, large and small moduli stay finite.
+    for (double mu : {1e-12, 1.0, 1e12})
+        for (double scale : {1e-12, 1.0, 1e12})
+            for (BC type : {D, N, R})
+            {
+                const double w = 2 * mu / 0.5;
+                const auto c = boundary_coefficients(0.3, mu, 0.5, type, scale * w);
+                for (double x : {c.transmissibility, c.xi, c.xi_tilde, c.weight, c.data_weight,
+                                 c.stress_datum})
+                    EXPECT_TRUE(std::isfinite(x)) << "mu " << mu << " scale " << scale;
+                EXPECT_NEAR(c.xi + c.xi_tilde, 1.0, 1e-15);
+            }
+    const auto stiff = boundary_coefficients(1.0, 1.0, 1.0, R, 1e12 * 2.0);
+    EXPECT_NEAR(stiff.xi_tilde, 1.0, 1e-11);
+    EXPECT_NEAR(stiff.transmissibility, 2.0, 1e-10);
+}
+
 TEST(TpsaDetail, ClosestComponentTakesFirstOnTies)
 {
     using tpsa_detail::closest_component;
@@ -607,6 +722,198 @@ TEST(TpsaDetail, ClosestComponentTakesFirstOnTies)
     EXPECT_EQ(closest_component(2, std::vector<double>{0.5, -0.5}), 0);
     EXPECT_EQ(closest_component(3, std::vector<double>{0.1, 0.5, -0.5}), 1);
     EXPECT_EQ(closest_component(3, std::vector<double>{0.1, 0.2, -0.5}), 2);
+}
+
+// A 2 x 1 cell with mu = 3. Face x+ has area 1, N = (1, 0), s = +1, delta = 1, so w = 6.
+// Dirichlet in x, Neumann in y (t = (6, 0), Xi = (0, 1), Xi~ = (1, 0), d = (1, 1/6),
+// b = (6, 1)); A = w = 6; the closest component x is Dirichlet, so P = 0.
+// R_hat = (N_y, -N_x) = (0, -1), R_bar = (-N_y, N_x) = (0, 1). The table of
+// records/notes/tpsa.md gives
+//   stress -s t = (-6, 0); stress_rotation -[a != N] R_hat_a Xi~_a = (0, 0);
+//   stress_total_pressure [a != N] N_a Xi~_a = (1, 0); rotation_displacement -R_bar_b Xi_b =
+//   (0, -1); rotation_rotation -s sum_a [a != D] R_bar_a R_hat_a / (A |k|) = 1/6;
+//   solid_mass_displacement N_b Xi_b = (0, 0); solid_mass_total_pressure -s P |k| / A = 0;
+//   bound_stress s b = (6, 1); bound_rotation_displacement -R_bar_b d_b = (0, -1/6);
+//   bound_mass_displacement N_b d_b = (1, 0).
+TEST(Tpsa, HandComputedMixedFace2dPositiveSign)
+{
+    auto grid = single_cell({1, 1}, {2.0, 1.0});
+    const int f = face_on_side(*grid, 0, true);
+    ASSERT_EQ(grid->sign_of_face_cell(f, 0), 1);
+    const auto bc = conditions_on_face(*grid, f, {D, N});
+    const auto d = tpsa(*grid, std::vector<double>{3.0}, bc, {});
+    FaceBlocks e;
+    e.stress = {-6, 0, 0, 0};
+    e.stress_rotation = {0, 0};
+    e.stress_total_pressure = {1, 0};
+    e.rotation_displacement = {0, -1};
+    e.rotation_rotation = {1.0 / 6};
+    e.mass_displacement = {0, 0};
+    e.mass_total_pressure = {0};
+    e.bound_stress = {6, 0, 0, 1};
+    e.bound_rotation_displacement = {0, -1.0 / 6};
+    e.bound_mass_displacement = {1, 0};
+    expect_face(*grid, d, f, e);
+}
+
+// Face y- of the same cell: area 2, N = (0, 2), s = -1, delta = 1/2, w = 12; Dirichlet in x,
+// Neumann in y: t = (24, 0), Xi = (0, 1), Xi~ = (1, 0), d = (1, 1/24), b = (24, 1); A = 12;
+// the closest component y is Neumann, so P = 1. R_hat = (2, 0), R_bar = (-2, 0).
+//   stress -s t = (24, 0); stress_rotation = (-R_hat_0 Xi~_0, 0) = (-2, 0);
+//   stress_total_pressure = (0, 0); rotation_displacement = (0, 0); rotation_rotation = 0;
+//   solid_mass_displacement N_b Xi_b = (0, 2); solid_mass_total_pressure = -s P |k| / A = 1/6;
+//   bound_stress s b = (-24, -1); bound_rotation_displacement = (2, 0);
+//   bound_mass_displacement = (0, 2/24).
+TEST(Tpsa, HandComputedMixedFace2dNegativeSign)
+{
+    auto grid = single_cell({1, 1}, {2.0, 1.0});
+    const int f = face_on_side(*grid, 1, false);
+    ASSERT_EQ(grid->sign_of_face_cell(f, 0), -1);
+    const auto bc = conditions_on_face(*grid, f, {D, N});
+    const auto d = tpsa(*grid, std::vector<double>{3.0}, bc, {});
+    FaceBlocks e;
+    e.stress = {24, 0, 0, 0};
+    e.stress_rotation = {-2, 0};
+    e.stress_total_pressure = {0, 0};
+    e.rotation_displacement = {0, 0};
+    e.rotation_rotation = {0};
+    e.mass_displacement = {0, 2};
+    e.mass_total_pressure = {1.0 / 6};
+    e.bound_stress = {-24, 0, 0, -1};
+    e.bound_rotation_displacement = {2, 0};
+    e.bound_mass_displacement = {0, 2.0 / 24};
+    expect_face(*grid, d, f, e);
+}
+
+// Face x+ with Robin weights alpha = (6, 3) (A2 form: sigma_a + alpha_a u_a = g_a), mu = 3,
+// delta = 1, |k| = 1, w = 6:
+//   x: m = 12, Xi = 1/2, Xi~ = 1/2, t = 2 * 6 * 3 / (6 + 3) = 4, d = 1/12 + 6/12 = 7/12,
+//      b = Xi + t = 9/2;
+//   y: m = 9, Xi = 2/3, Xi~ = 1/3, t = 2 * 3 * 3 / (3 + 3) = 3, d = 1/9 + 3/9 = 4/9,
+//      b = 2/3 + 3 = 11/3.
+// A = w + sum alpha_a N_a^2 / |k|^2 = 12; the closest component x is not Dirichlet: P = 1.
+// R_hat = (0, -1), R_bar = (0, 1), s = +1:
+//   stress (-4, -3); stress_rotation -R_hat_a Xi~_a = (0, 1/3);
+//   stress_total_pressure N_a Xi~_a = (1/2, 0); rotation_displacement -R_bar_b Xi_b = (0, -2/3);
+//   rotation_rotation -sum_a R_bar_a R_hat_a / (A |k|) = 1/12;
+//   solid_mass_displacement N_b Xi_b = (1/2, 0); solid_mass_total_pressure -s P |k| / A = -1/12;
+//   bound_stress (9/2, 11/3); bound_rotation_displacement -R_bar_b d_b = (0, -4/9);
+//   bound_mass_displacement N_b d_b = (7/12, 0).
+TEST(Tpsa, HandComputedRobinFace2d)
+{
+    auto grid = single_cell({1, 1}, {2.0, 1.0});
+    const int f = face_on_side(*grid, 0, true);
+    const auto bc = conditions_on_face(*grid, f, {R, R});
+    std::vector<double> alpha(bc.size(), 0.0);
+    alpha[2 * f] = 6;
+    alpha[2 * f + 1] = 3;
+    const auto d = tpsa(*grid, std::vector<double>{3.0}, bc, alpha);
+    FaceBlocks e;
+    e.stress = {-4, 0, 0, -3};
+    e.stress_rotation = {0, 1.0 / 3};
+    e.stress_total_pressure = {0.5, 0};
+    e.rotation_displacement = {0, -2.0 / 3};
+    e.rotation_rotation = {1.0 / 12};
+    e.mass_displacement = {0.5, 0};
+    e.mass_total_pressure = {-1.0 / 12};
+    e.bound_stress = {4.5, 0, 0, 11.0 / 3};
+    e.bound_rotation_displacement = {0, -4.0 / 9};
+    e.bound_mass_displacement = {7.0 / 12, 0};
+    expect_face(*grid, d, f, e);
+}
+
+// A 3d cell of size 2 x 1 x 1/2, mu = 3. Face x+: |k| = 1/2, N = (1/2, 0, 0), s = +1,
+// delta = 1, w = 6, A = 6, R = [[0, 0, 0], [0, 0, -1/2], [0, 1/2, 0]] (rows N x e_b),
+// R R = diag(0, -1/4, -1/4).
+//
+// Normal Neumann, tangential Dirichlet (types N, D, D): t = (0, 3, 3), Xi = (1, 0, 0),
+// Xi~ = (0, 1, 1), d = (1/3, 1, 1), b = (1, 3, 3); P = 1 (x is not Dirichlet).
+//   stress -s t = (0, -3, -3); stress_rotation -[a != N] R_ab Xi~_b has the entries
+//   (1, 2) = 1/2 and (2, 1) = -1/2; stress_total_pressure = 0; rotation_displacement
+//   -R_ab Xi_b = 0 (column x of R is zero); rotation_rotation -s [a != D] (R R)_ab / (A |k|)
+//   = 0 (row x of R R is zero); solid_mass_displacement N_b Xi_b = (1/2, 0, 0);
+//   solid_mass_total_pressure = -s P |k| / A = -1/12; bound_stress (1, 3, 3);
+//   bound_rotation_displacement -R_ab d_b: (1, 2) = 1/2, (2, 1) = -1/2;
+//   bound_mass_displacement N_b d_b = (1/6, 0, 0).
+TEST(Tpsa, HandComputedRollerFace3d)
+{
+    auto grid = single_cell({1, 1, 1}, {2.0, 1.0, 0.5});
+    const int f = face_on_side(*grid, 0, true);
+    ASSERT_EQ(grid->sign_of_face_cell(f, 0), 1);
+    const auto d =
+        tpsa(*grid, std::vector<double>{3.0}, conditions_on_face(*grid, f, {N, D, D}), {});
+    FaceBlocks e;
+    e.stress = {0, 0, 0, 0, -3, 0, 0, 0, -3};
+    e.stress_rotation = {0, 0, 0, 0, 0, 0.5, 0, -0.5, 0};
+    e.stress_total_pressure = {0, 0, 0};
+    e.rotation_displacement = std::vector<double>(9, 0.0);
+    e.rotation_rotation = std::vector<double>(9, 0.0);
+    e.mass_displacement = {0.5, 0, 0};
+    e.mass_total_pressure = {-1.0 / 12};
+    e.bound_stress = {1, 0, 0, 0, 3, 0, 0, 0, 3};
+    e.bound_rotation_displacement = {0, 0, 0, 0, 0, 0.5, 0, -0.5, 0};
+    e.bound_mass_displacement = {1.0 / 6, 0, 0};
+    expect_face(*grid, d, f, e);
+}
+
+// The same face with Dirichlet in x and z and Neumann in y: the tangential components have
+// different types. t = (3, 0, 3), Xi = (0, 1, 0), Xi~ = (1, 0, 1), d = (1, 1/3, 1),
+// b = (3, 1, 3); the closest component x is Dirichlet, so P = 0.
+// PorePy's filters give stress_rotation = 0: the rows of Dirichlet components x and z
+// keep only the columns whose component is not Neumann, and R_ab is non-zero only for
+// (a, b) = (1, 2), (2, 1), where the row is Neumann or the column is. (A per-row weight
+// -Xi~_a R_ab would give (2, 1) = -1/2 instead.) The zeros are stored.
+//   stress (-3, 0, -3); stress_total_pressure (1/2, 0, 0); rotation_displacement
+//   -R_ab Xi_b: (2, 1) = -1/2; rotation_rotation -s [a != D] (R R)_ab / (A |k|): the only
+//   row that is not Dirichlet is y, (1, 1) = 1/4 / 3 = 1/12; solid_mass_displacement
+//   N_b Xi_b = 0; solid_mass_total_pressure = -0 (P = 0); bound_stress (3, 1, 3);
+//   bound_rotation_displacement -R_ab d_b: (1, 2) = 1/2, (2, 1) = -1/6;
+//   bound_mass_displacement N_b d_b = (1/2, 0, 0).
+TEST(Tpsa, HandComputedMixedTangentialFace3d)
+{
+    auto grid = single_cell({1, 1, 1}, {2.0, 1.0, 0.5});
+    const int f = face_on_side(*grid, 0, true);
+    const auto d =
+        tpsa(*grid, std::vector<double>{3.0}, conditions_on_face(*grid, f, {D, N, D}), {});
+    FaceBlocks e;
+    e.stress = {-3, 0, 0, 0, 0, 0, 0, 0, -3};
+    e.stress_rotation = std::vector<double>(9, 0.0);
+    e.stress_total_pressure = {0.5, 0, 0};
+    e.rotation_displacement = {0, 0, 0, 0, 0, 0, 0, -0.5, 0};
+    e.rotation_rotation = {0, 0, 0, 0, 1.0 / 12, 0, 0, 0, 0};
+    e.mass_displacement = {0, 0, 0};
+    e.mass_total_pressure = {0};
+    e.bound_stress = {3, 0, 0, 0, 1, 0, 0, 0, 3};
+    e.bound_rotation_displacement = {0, 0, 0, 0, 0, 0.5, 0, -1.0 / 6, 0};
+    e.bound_mass_displacement = {0.5, 0, 0};
+    expect_face(*grid, d, f, e);
+    // The block of the stress rotation is stored, with its zeros.
+    EXPECT_EQ(d.stress_rotation->row_ptr()[3 * (f + 1)] - d.stress_rotation->row_ptr()[3 * f], 9);
+}
+
+// The face x- (N = (1/2, 0, 0), s = -1) with types (N, D, D): as for x+ with the sign of the
+// stress, the solid mass stabilisation and the rotation-rotation entries reversed:
+// stress (0, 3, 3), solid_mass_total_pressure +1/12, bound_stress (-1, -3, -3).
+TEST(Tpsa, HandComputedFace3dNegativeSign)
+{
+    auto grid = single_cell({1, 1, 1}, {2.0, 1.0, 0.5});
+    const int f = face_on_side(*grid, 0, false);
+    ASSERT_EQ(grid->sign_of_face_cell(f, 0), -1);
+    ASSERT_EQ(grid->face_normal(f)[0], 0.5);
+    const auto d =
+        tpsa(*grid, std::vector<double>{3.0}, conditions_on_face(*grid, f, {N, D, D}), {});
+    FaceBlocks e;
+    e.stress = {0, 0, 0, 0, 3, 0, 0, 0, 3};
+    e.stress_rotation = {0, 0, 0, 0, 0, 0.5, 0, -0.5, 0};
+    e.stress_total_pressure = {0, 0, 0};
+    e.rotation_displacement = std::vector<double>(9, 0.0);
+    e.rotation_rotation = std::vector<double>(9, 0.0);
+    e.mass_displacement = {0.5, 0, 0};
+    e.mass_total_pressure = {1.0 / 12};
+    e.bound_stress = {-1, 0, 0, 0, -3, 0, 0, 0, -3};
+    e.bound_rotation_displacement = {0, 0, 0, 0, 0, 0.5, 0, -0.5, 0};
+    e.bound_mass_displacement = {1.0 / 6, 0, 0};
+    expect_face(*grid, d, f, e);
 }
 
 // Oblique face, 2d: N = (0.6, -0.8) * 2 (|k| = 2), s = +1, with types (D, N) and
@@ -652,6 +959,75 @@ TEST(TpsaDetail, BoundaryRotationEntriesOblique3d)
         EXPECT_NEAR(e.stress_rotation[k], stress_rotation[k], 1e-15) << k;
         EXPECT_NEAR(e.rotation_rotation[k], rotation_rotation[k], 1e-15) << k;
     }
+}
+
+// Pattern rules: a block is stored by a boundary face if one of its entries can be non-zero
+// for the types of the face; mixed and Robin faces store everything, with explicit zeros.
+TEST(Tpsa, PatternFollowsConditionTypes)
+{
+    auto grid = cartesian(2, {2, 1});
+    // The boundary faces of cell 0 in a 2 x 1 grid: x- (0), y- and y+.
+    std::vector<int> boundary;
+    for (int f = 0; f < grid->num_faces(); ++f)
+        if (grid->cells_of_face(f).size() == 1) boundary.push_back(f);
+    ASSERT_EQ(boundary.size(), 6u);
+    const int dir = boundary[0], neu = boundary[1], mixed = boundary[2], rob = boundary[3];
+    std::vector<BC> bc(2 * grid->num_faces(), D);
+    bc[2 * neu] = bc[2 * neu + 1] = N;
+    bc[2 * mixed] = D;
+    bc[2 * mixed + 1] = N;
+    bc[2 * rob] = bc[2 * rob + 1] = R;
+    std::vector<double> alpha(bc.size(), 2.0);
+    const auto d = tpsa(*grid, std::vector<double>{1.0, 2.0}, bc, alpha);
+
+    auto count = [&](const std::shared_ptr<CompressedDataStorage<double>>& m, int rows, int f)
+    { return m->row_ptr()[rows * (f + 1)] - m->row_ptr()[rows * f]; };
+    // Columns per face: one cell, so entries are one block of the face.
+    EXPECT_EQ(count(d.stress, 2, dir), 2);
+    EXPECT_EQ(count(d.stress_rotation, 2, dir), 2);
+    EXPECT_EQ(count(d.rotation_displacement, 1, dir), 0);
+    EXPECT_EQ(count(d.solid_mass_displacement, 1, dir), 0);
+    EXPECT_EQ(count(d.rotation_rotation, 1, dir), 0);
+    EXPECT_EQ(count(d.solid_mass_total_pressure, 1, dir), 1);
+
+    EXPECT_EQ(count(d.stress, 2, neu), 0);
+    EXPECT_EQ(count(d.stress_rotation, 2, neu), 0);
+    EXPECT_EQ(count(d.stress_total_pressure, 2, neu), 0);
+    EXPECT_EQ(count(d.rotation_displacement, 1, neu), 2);
+    EXPECT_EQ(count(d.solid_mass_displacement, 1, neu), 2);
+    EXPECT_EQ(count(d.rotation_rotation, 1, neu), 1);
+
+    for (int f : {mixed, rob})
+    {
+        EXPECT_EQ(count(d.stress, 2, f), 2);
+        EXPECT_EQ(count(d.stress_rotation, 2, f), 2);
+        EXPECT_EQ(count(d.stress_total_pressure, 2, f), 2);
+        EXPECT_EQ(count(d.rotation_displacement, 1, f), 2);
+        EXPECT_EQ(count(d.solid_mass_displacement, 1, f), 2);
+        EXPECT_EQ(count(d.rotation_rotation, 1, f), 1);
+    }
+    // Internal faces keep their pattern: no rotation-rotation entries.
+    for (int f = 0; f < grid->num_faces(); ++f)
+        if (grid->cells_of_face(f).size() == 2) EXPECT_EQ(count(d.rotation_rotation, 1, f), 0);
+    // Boundary matrices: one block per boundary face, none on internal faces.
+    for (int f = 0; f < grid->num_faces(); ++f)
+    {
+        const bool boundary_face = grid->cells_of_face(f).size() == 1;
+        EXPECT_EQ(count(d.bound_stress, 2, f), boundary_face ? 2 : 0);
+        EXPECT_EQ(count(d.bound_rotation_displacement, 1, f), boundary_face ? 2 : 0);
+        EXPECT_EQ(count(d.bound_mass_displacement, 1, f), boundary_face ? 2 : 0);
+    }
+
+    // The pattern does not depend on shear modulus or Robin weights, only on the types.
+    std::vector<double> other_alpha(bc.size(), 0.5);
+    const auto e = tpsa(*grid, std::vector<double>{4.0, 0.1}, bc, other_alpha);
+    EXPECT_EQ(d.stress_rotation->col_idx(), e.stress_rotation->col_idx());
+    EXPECT_EQ(d.rotation_rotation->row_ptr(), e.rotation_rotation->row_ptr());
+    EXPECT_EQ(d.bound_stress->col_idx(), e.bound_stress->col_idx());
+    std::vector<BC> other = bc;
+    other[2 * neu] = D;
+    const auto g = tpsa(*grid, std::vector<double>{1.0, 2.0}, other, alpha);
+    EXPECT_NE(d.stress->row_ptr(), g.stress->row_ptr());
 }
 
 TEST(Tpsa, AllDirichletOverloadsAgreeBitwise)
@@ -707,42 +1083,6 @@ TEST(Tpsa, ShapesOfBoundaryMatrices)
             ++i;
         }
     }
-}
-
-TEST(TpsaDetail, RobinWithZeroWeightIsNeumannBitwise)
-{
-    using tpsa_detail::boundary_coefficients;
-    for (double mu : {1e-12, 0.3, 7.0, 1e12})
-    {
-        const auto neu = boundary_coefficients(0.7, mu, 0.45, N, 0);
-        const auto rob = boundary_coefficients(0.7, mu, 0.45, R, 0.0);
-        EXPECT_EQ(rob.transmissibility, neu.transmissibility);
-        EXPECT_EQ(rob.xi, neu.xi);
-        EXPECT_EQ(rob.xi_tilde, neu.xi_tilde);
-        EXPECT_EQ(rob.weight, neu.weight);
-        EXPECT_EQ(rob.data_weight, neu.data_weight);
-        EXPECT_EQ(rob.stress_datum, neu.stress_datum);
-    }
-}
-
-TEST(TpsaDetail, BoundaryCoefficientsStayFinite)
-{
-    using tpsa_detail::boundary_coefficients;
-    // Large Robin weights approach Dirichlet, large and small moduli stay finite.
-    for (double mu : {1e-12, 1.0, 1e12})
-        for (double scale : {1e-12, 1.0, 1e12})
-            for (BC type : {D, N, R})
-            {
-                const double w = 2 * mu / 0.5;
-                const auto c = boundary_coefficients(0.3, mu, 0.5, type, scale * w);
-                for (double x : {c.transmissibility, c.xi, c.xi_tilde, c.weight, c.data_weight,
-                                 c.stress_datum})
-                    EXPECT_TRUE(std::isfinite(x)) << "mu " << mu << " scale " << scale;
-                EXPECT_NEAR(c.xi + c.xi_tilde, 1.0, 1e-15);
-            }
-    const auto stiff = boundary_coefficients(1.0, 1.0, 1.0, R, 1e12 * 2.0);
-    EXPECT_NEAR(stiff.xi_tilde, 1.0, 1e-11);
-    EXPECT_NEAR(stiff.transmissibility, 2.0, 1e-10);
 }
 
 TEST(Tpsa, RejectsInvalidBoundaryInput)
