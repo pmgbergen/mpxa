@@ -45,7 +45,7 @@ double cell_face_distance(const Grid& grid, int face, int cell)
     const double distance = std::abs(projection) / grid.face_area(face);
     if (!(distance > 0) || !std::isfinite(distance))
         throw std::runtime_error("tpsa: zero or non-finite cell-face distance at face " +
-                                 std::to_string(face));
+                                 std::to_string(face) + ", cell " + std::to_string(cell));
     return distance;
 }
 
@@ -511,9 +511,10 @@ void validate_input(const Grid& grid, std::span<const double> shear_modulus,
         throw std::invalid_argument("tpsa: grid dimension must be 2 or 3");
     if (static_cast<int>(shear_modulus.size()) != grid.num_cells())
         throw std::invalid_argument("tpsa: one shear modulus per cell is required");
-    for (double mu : shear_modulus)
-        if (!(mu > 0) || !std::isfinite(mu))
-            throw std::invalid_argument("tpsa: shear modulus must be finite and positive");
+    for (size_t c = 0; c < shear_modulus.size(); ++c)
+        if (!(shear_modulus[c] > 0) || !std::isfinite(shear_modulus[c]))
+            throw std::invalid_argument(
+                "tpsa: shear modulus must be finite and positive, at cell " + std::to_string(c));
 
     const int nd = grid.dim();
     const size_t num_entries = size_t(nd) * grid.num_faces();
@@ -529,15 +530,19 @@ void validate_input(const Grid& grid, std::span<const double> shear_modulus,
         {
             if (bc_type[nd * f + a] != BoundaryCondition::Robin) continue;
             ++num_robin;
+            const std::string where =
+                " at face " + std::to_string(f) + ", component " + std::to_string(a);
             if (robin_weight.empty())
-                throw std::invalid_argument("tpsa: Robin conditions need Robin weights");
+                throw std::invalid_argument("tpsa: Robin condition without Robin weights" + where);
             const double alpha = robin_weight[nd * f + a];
             if (!(alpha >= 0) || !std::isfinite(alpha))
-                throw std::invalid_argument("tpsa: Robin weight must be finite and non-negative");
+                throw std::invalid_argument("tpsa: Robin weight must be finite and non-negative" +
+                                            where);
         }
         if (num_robin != 0 && num_robin != nd)
-            throw std::invalid_argument(
-                "tpsa: Robin conditions cannot be mixed with other conditions on a face");
+            throw std::invalid_argument("tpsa: Robin conditions cannot be mixed with other " +
+                                        std::string("conditions on a face, at face ") +
+                                        std::to_string(f));
     }
 }
 }  // namespace
