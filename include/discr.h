@@ -85,9 +85,11 @@ struct TpsaDiscretization
 // the datum weights d and b), R_s and R_d the rotation blocks of the face and N its normal:
 //   stress                     -t_a s                                  (row a)
 //   stress_total_pressure      [T_a != Neumann] N_a Xi~_a
-//   stress_rotation            rows a with T_a != Neumann: -R_s Xi~
+//   stress_rotation            -[T_a != Neumann] R_s(a,b) Xi~_b          (3d, row a, column b)
+//                              -[T_a != Neumann] R_s(a) Xi~_a            (2d, row a)
 //   rotation_displacement      -R_d Xi
-//   rotation_rotation          rows a with T_a != Dirichlet: -s R_s R_d / (A |k|)
+//   rotation_rotation          -s [T_a != Dirichlet] (R_s R_d)(a,b) / (A |k|)   (3d, row a)
+//                              -s sum_a [T_a != Dirichlet] R_d(a) R_s(a) / (A |k|)  (2d)
 //   solid_mass_displacement    N^T Xi
 //   solid_mass_total_pressure  -|k| s / A, or 0 if the component closest to N is Dirichlet
 //   bound_stress               s b_a                                   (column a of the face)
