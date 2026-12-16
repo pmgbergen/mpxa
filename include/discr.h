@@ -68,13 +68,34 @@ struct TpsaDiscretization
 // bound_* matrices. Robin is PorePy's single-datum form with a diagonal weight; Robin with
 // alpha = 0 is the Neumann condition.
 //
-// The boundary treatment reproduces PorePy's `Tpsa` (version 1.14), including its limits: the
-// rotation entries of a face with different types in its tangential components, and of a
-// face with mixed conditions that is not aligned with a coordinate axis, are not those of a
-// consistent per-component derivation, so a linear displacement is not reproduced exactly
-// there; the Robin conditions are PorePy's own, for which a constant displacement is not
-// stress free. Pure Neumann problems are discretized without complaint (the singular system
-// is the caller's concern). See records/notes/tpsa.md.
+// The boundary treatment reproduces PorePy's `Tpsa` (version 1.14), including its limits:
+//  - the rotation entries of a face with different types in its tangential components, and of
+//    a face with mixed conditions that is not aligned with a coordinate axis, are not those of
+//    a consistent per-component derivation, so a linear displacement is not reproduced exactly
+//    there. It is reproduced exactly on faces aligned with a coordinate axis, with any types per
+//    component in 2d and with the same type in both tangential components in 3d, and on
+//    faces of any orientation with the same type in all components;
+//  - the Robin conditions are PorePy's own, for which a constant displacement is not stress
+//    free;
+//  - pure Neumann problems are discretized without complaint (the singular system is the
+//    caller's concern).
+//
+// Entries of a boundary face with one cell i and sign s of the face in it, for the type T_a of
+// component a, with the coefficients of boundary_coefficients() in tpsa_detail.h (t, Xi, Xi~,
+// the datum weights d and b), R_s and R_d the rotation blocks of the face and N its normal:
+//   stress                     -t_a s                                  (row a)
+//   stress_total_pressure      [T_a != Neumann] N_a Xi~_a
+//   stress_rotation            rows a with T_a != Neumann: -R_s Xi~
+//   rotation_displacement      -R_d Xi
+//   rotation_rotation          rows a with T_a != Dirichlet: -s R_s R_d / (A |k|)
+//   solid_mass_displacement    N^T Xi
+//   solid_mass_total_pressure  -|k| s / A, or 0 if the component closest to N is Dirichlet
+//   bound_stress               s b_a                                   (column a of the face)
+//   bound_rotation_displacement  -R_d d
+//   bound_mass_displacement    N^T d
+// with A = 2 mu / delta + sum_a alpha_a (N_a / |k|)^2 (alpha = 0 unless Robin). Details of the
+// rotation entries are in boundary_rotation_entries(). Dirichlet in all components gives the
+// entries of eq. (A2.25)-(A2.28); Neumann gives Xi = 1, Xi~ = 0, t = 0.
 //
 // The face stress, rotation flux and solid mass flux of eq. (3.7), (3.8), (1.15) are
 //   sigma = stress u + stress_rotation r + stress_total_pressure p + bound_stress g,
