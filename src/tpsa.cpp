@@ -81,8 +81,30 @@ RotationBlocks rotation_blocks(int nd, std::span<const double> normal)
     return blocks;
 }
 
-CsrPattern build_pattern(const Grid& grid, const BlockLayout& layout)
+namespace
 {
+bool stores_boundary_face(BoundaryRule rule, const FaceTypes& types)
+{
+    switch (rule)
+    {
+        case BoundaryRule::Never:
+            return false;
+        case BoundaryRule::Always:
+            return true;
+        case BoundaryRule::UnlessAllNeumann:
+            return types.not_all_neumann;
+        case BoundaryRule::UnlessAllDirichlet:
+            return types.not_all_dirichlet;
+    }
+    return false;
+}
+}  // namespace
+
+CsrPattern build_pattern(const Grid& grid, const BlockLayout& layout,
+                         std::span<const FaceTypes> types)
+{
+    if (static_cast<int>(types.size()) != grid.num_faces())
+        throw std::invalid_argument("tpsa: one set of face types per face is required");
     const long long num_rows = static_cast<long long>(layout.rows_per_face) * grid.num_faces();
     const long long num_cols = static_cast<long long>(layout.cols_per_cell) * grid.num_cells();
     if (num_rows > INT_MAX || num_cols > INT_MAX)
@@ -96,7 +118,9 @@ CsrPattern build_pattern(const Grid& grid, const BlockLayout& layout)
         const int n_cells = static_cast<int>(grid.cells_of_face(f).size());
         if (n_cells < 1 || n_cells > 2)
             throw std::invalid_argument("tpsa: a face must have one or two cells");
-        cells_per_row[f] = (layout.internal_only && n_cells == 1) ? 0 : n_cells;
+        const bool stored =
+            n_cells == 2 ? layout.internal : stores_boundary_face(layout.boundary, types[f]);
+        cells_per_row[f] = stored ? n_cells : 0;
         nnz += static_cast<long long>(layout.rows_per_face) * cells_per_row[f] *
                layout.entries_per_cell;
     }
@@ -137,8 +161,8 @@ struct FaceMatrix
     CsrPattern pattern;
     std::vector<double> values;
 
-    FaceMatrix(const Grid& grid, const BlockLayout& block_layout)
-        : layout(block_layout), pattern(build_pattern(grid, block_layout))
+    FaceMatrix(const Grid& grid, const BlockLayout& block_layout, std::span<const FaceTypes> types)
+        : layout(block_layout), pattern(build_pattern(grid, block_layout, types))
     {
         values.assign(pattern.col_idx.size(), 0.0);
     }
@@ -175,14 +199,20 @@ TpsaDiscretization tpsa(const Grid& grid, std::span<const double> shear_modulus)
     const int nd = grid.dim();
     const int nr = num_rotation_components(nd);
 
-    // Layouts: {rows per face, columns per cell, entries per cell, diagonal, internal only}.
-    FaceMatrix stress(grid, {nd, nd, 1, true, false});
-    FaceMatrix stress_rotation(grid, {nd, nr, nr, false, false});
-    FaceMatrix stress_total_pressure(grid, {nd, 1, 1, false, false});
-    FaceMatrix rotation_displacement(grid, {nr, nd, nd, false, true});
-    FaceMatrix rotation_rotation(grid, {nr, nr, 0, false, true});
-    FaceMatrix mass_displacement(grid, {1, nd, nd, false, true});
-    FaceMatrix mass_total_pressure(grid, {1, 1, 1, false, false});
+    // Homogeneous Dirichlet conditions on every boundary face.
+    const std::vector<FaceTypes> types(grid.num_faces(), FaceTypes{false, true});
+
+    // Layouts: {rows per face, columns per cell, entries per cell, diagonal, internal faces,
+    // boundary rule}.
+    using Rule = BoundaryRule;
+    FaceMatrix stress(grid, {nd, nd, 1, true, true, Rule::UnlessAllNeumann}, types);
+    FaceMatrix stress_rotation(grid, {nd, nr, nr, false, true, Rule::UnlessAllNeumann}, types);
+    FaceMatrix stress_total_pressure(grid, {nd, 1, 1, false, true, Rule::UnlessAllNeumann}, types);
+    FaceMatrix rotation_displacement(grid, {nr, nd, nd, false, true, Rule::UnlessAllDirichlet},
+                                     types);
+    FaceMatrix rotation_rotation(grid, {nr, nr, 0, false, false, Rule::Never}, types);
+    FaceMatrix mass_displacement(grid, {1, nd, nd, false, true, Rule::UnlessAllDirichlet}, types);
+    FaceMatrix mass_total_pressure(grid, {1, 1, 1, false, true, Rule::Always}, types);
 
     for (int f = 0; f < grid.num_faces(); ++f)
     {

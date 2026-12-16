@@ -74,27 +74,49 @@ struct CsrPattern
     std::vector<int> col_idx;
 };
 
+// Which boundary conditions a boundary face carries, as far as the storage of a matrix is
+// concerned. Robin counts as neither Dirichlet nor Neumann. Internal faces have no entry.
+struct FaceTypes
+{
+    bool not_all_dirichlet;  // some component is not Dirichlet
+    bool not_all_neumann;    // some component is not Neumann
+};
+
+// When a matrix stores entries for a boundary face, as a function of its conditions.
+enum class BoundaryRule
+{
+    Never,
+    Always,
+    UnlessAllNeumann,    // the entries vanish if every component is Neumann
+    UnlessAllDirichlet,  // the entries vanish if every component is Dirichlet
+};
+
 // How a face matrix couples the rows of a face to the cells of that face. Row
 // rows_per_face * f + a of face f holds, for each cell c of the face in increasing
 // order, entries_per_cell consecutive columns, with column
 //   cols_per_cell * c + b            for b in [0, entries_per_cell), or
 //   cols_per_cell * c + a            if `diagonal` (one entry per cell, same component).
-// Only internal faces (two cells) have entries if `internal_only`; otherwise every face
-// has them. With entries_per_cell = 0 the matrix is empty.
+// Faces with two cells have entries if `internal`. A boundary face has entries as
+// `boundary` demands for its FaceTypes; then the whole block of the face is stored, also
+// the entries that are zero for the conditions of the face. With entries_per_cell = 0 the
+// matrix is empty.
 struct BlockLayout
 {
     int rows_per_face;
     int cols_per_cell;
     int entries_per_cell;
     bool diagonal;
-    bool internal_only;
+    bool internal;
+    BoundaryRule boundary;
 };
 
-// Builds the CSR structure of a face matrix with the given layout. The structure depends
-// on topology and layout only, not on geometry or material. Throws std::overflow_error if
+// Builds the CSR structure of a face matrix with the given layout. `types` has one entry
+// per face (those of internal faces are ignored). The structure depends on topology, layout
+// and boundary condition types only, not on geometry or material. Throws std::overflow_error if
 // a dimension or the number of entries does not fit in an int, and std::invalid_argument
 // if a face has more than two cells.
-CsrPattern build_pattern(const Grid& grid, const BlockLayout& layout);
+CsrPattern build_pattern(const Grid& grid, const BlockLayout& layout,
+                         std::span<const FaceTypes> types);
 
 // Position in the value array of the entry of row `rows_per_face * f + a` for the cell with
 // rank `rank` (0 or 1) among the sorted cells of the face, component b.
