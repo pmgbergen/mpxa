@@ -8,6 +8,18 @@
 #include <vector>
 #include <span>
 
+// The CSR arrays of a matrix, moved out of a CompressedDataStorage by release_csr().
+// `row_ptr` has num_rows + 1 entries; `col_idx` and `values` have row_ptr[num_rows].
+template <typename T>
+struct CsrArrays
+{
+    int num_rows;
+    int num_cols;
+    std::vector<int> row_ptr;
+    std::vector<int> col_idx;
+    std::vector<T> values;
+};
+
 template <typename T>
 class CompressedDataStorage
 {
@@ -38,6 +50,12 @@ class CompressedDataStorage
     // underlying data.
     std::vector<T> values();
     T value(const int row, const int col);
+
+    // Moves the CSR arrays out without copying, for a caller that takes over their memory
+    // (e.g. to hand it to NumPy). Afterwards the object is an empty 0 x 0 matrix and any
+    // CSC data built by the constructor is dropped; spans and references obtained from
+    // the object earlier are invalid.
+    CsrArrays<T> release_csr();
 
    private:
     int m_num_rows;

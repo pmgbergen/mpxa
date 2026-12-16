@@ -152,6 +152,37 @@ TEST(CompressedDataStorageCSC, EmptyColumnViaCscPath)
     EXPECT_TRUE(rows.empty());
 }
 
+// release_csr() hands over the arrays and leaves an empty matrix.
+TEST_F(CompressedDataStorageTest, ReleaseCsrMovesArraysOut)
+{
+    const int* data_before = storage->col_idx().data();
+    CsrArrays<double> arrays = storage->release_csr();
+
+    EXPECT_EQ(arrays.num_rows, 3);
+    EXPECT_EQ(arrays.num_cols, 3);
+    EXPECT_EQ(arrays.row_ptr, (std::vector<int>{0, 2, 4, 4}));
+    EXPECT_EQ(arrays.col_idx, (std::vector<int>{0, 1, 1, 2}));
+    EXPECT_EQ(arrays.values, (std::vector<double>{1.0, 2.0, 3.0, 4.0}));
+    // Moved, not copied.
+    EXPECT_EQ(arrays.col_idx.data(), data_before);
+
+    EXPECT_EQ(storage->num_rows(), 0);
+    EXPECT_EQ(storage->num_cols(), 0);
+    EXPECT_EQ(storage->row_ptr(), (std::vector<int>{0}));
+    EXPECT_TRUE(storage->col_idx().empty());
+    EXPECT_TRUE(storage->data().empty());
+}
+
+// Releasing a matrix that also holds CSC data drops the CSC data too.
+TEST(CompressedDataStorage, ReleaseCsrWithCscData)
+{
+    CompressedDataStorage<double> m(2, 2, {0, 1, 2}, {1, 0}, {5.0, 6.0}, true);
+    CsrArrays<double> arrays = m.release_csr();
+    EXPECT_EQ(arrays.values, (std::vector<double>{5.0, 6.0}));
+    EXPECT_EQ(m.num_rows(), 0);
+    EXPECT_TRUE(m.data().empty());
+}
+
 // Main function to run all tests
 int main(int argc, char** argv)
 {
