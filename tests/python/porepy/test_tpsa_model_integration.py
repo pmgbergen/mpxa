@@ -137,21 +137,23 @@ def test_model_solution_matches_pp_tpsa(case):
         traction = tested.equation_system.evaluate(tested.contact_traction(fractures))
         assert np.max(np.abs(traction)) > 1e-2
 
-    # Per variable, each against the largest value of that variable.
+    # Per variable, against the largest value of that variable, but never against less
+    # than the largest displacement: variables that are zero up to round-off (a rotation
+    # under a rigid translation, say) are compared at round-off of the solution.
     names = {v.name for v in expected.equation_system.variables}
     assert "u" in names
+
+    def values(model, name):
+        return model.equation_system.get_variable_values(
+            variables=[name], time_step_index=0
+        )
+
+    floor = np.max(np.abs(values(expected, "u")))
     for name in sorted(names):
-        x_expected = expected.equation_system.get_variable_values(
-            variables=[name], time_step_index=0
-        )
-        x_tested = tested.equation_system.get_variable_values(
-            variables=[name], time_step_index=0
-        )
+        x_expected = values(expected, name)
+        x_tested = values(tested, name)
         assert x_expected.size == x_tested.size, name
-        scale = np.max(np.abs(x_expected))
-        if scale == 0:
-            assert np.max(np.abs(x_tested)) == 0, name
-            continue
+        scale = max(np.max(np.abs(x_expected)), floor)
         np.testing.assert_allclose(
             x_tested, x_expected, rtol=0, atol=1e-10 * scale, err_msg=name
         )
