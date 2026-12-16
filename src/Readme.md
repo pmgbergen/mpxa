@@ -14,7 +14,7 @@ content of the files are:
 * tpfa.cpp provides an implementation of the two-point flux approximation method.
 * mpfa.cpp provides an implementation of the multi-point flux approximation method.
 * tpsa.cpp provides an implementation of the two-point stress approximation (TPSA) for
-  linear elasticity with homogeneous Dirichlet conditions. It returns the face matrices of
+  linear elasticity with Dirichlet, Neumann and Robin conditions per face and component. It returns the face matrices of
   the discretization (`TpsaDiscretization`); helpers are declared in `tpsa_detail.h`.
 
 Motivated by the bridge to PorePy, the tpfa and mpfa discretization constructs, in
