@@ -264,7 +264,7 @@ TEST(Tpsa, MatchesPorePyWithBoundaryConditions)
         {
             SCOPED_TRACE(key);
             EXPECT_LE(tpsa_reference::max_row_relative_difference(to_dense(*m),
-                                                                  ref.matrices.at(key), 1e-14),
+                                                                  ref.matrices.at(key), 1e-15),
                       1e-12);
         }
     }
@@ -914,6 +914,110 @@ TEST(Tpsa, HandComputedFace3dNegativeSign)
     e.bound_rotation_displacement = {0, 0, 0, 0, 0, 0.5, 0, -0.5, 0};
     e.bound_mass_displacement = {1.0 / 6, 0, 0};
     expect_face(*grid, d, f, e);
+}
+
+// A face that is Neumann in every component, on the 2 x 1 cell of the tests above (face x+:
+// area 1, N = (1, 0), s = +1, delta = 1, mu = 3, w = 6): t = 0, Xi = (1, 1), Xi~ = (0, 0),
+// d = 1/w = 1/6, b = 1; A = 6, the closest component x is Neumann, so P = 1.
+// R_hat = (0, -1), R_bar = (0, 1).
+//   stress 0; stress_rotation 0; stress_total_pressure 0; rotation_displacement
+//   -R_bar_b Xi_b = (0, -1); rotation_rotation -s sum_a R_bar_a R_hat_a / (A |k|) = 1/6;
+//   solid_mass_displacement N_b Xi_b = (1, 0); solid_mass_total_pressure -s P |k| / A = -1/6;
+//   bound_stress s b = (1, 1); bound_rotation_displacement -R_bar_b d_b = (0, -1/6);
+//   bound_mass_displacement N_b d_b = (1/6, 0).
+// The matrices that a Dirichlet condition needs are not stored; the others are.
+TEST(Tpsa, HandComputedNeumannFace2d)
+{
+    auto grid = single_cell({1, 1}, {2.0, 1.0});
+    const int f = face_on_side(*grid, 0, true);
+    const auto d = tpsa(*grid, std::vector<double>{3.0}, conditions_on_face(*grid, f, {N, N}), {});
+    FaceBlocks e;
+    e.stress = {0, 0, 0, 0};
+    e.stress_rotation = {0, 0};
+    e.stress_total_pressure = {0, 0};
+    e.rotation_displacement = {0, -1};
+    e.rotation_rotation = {1.0 / 6};
+    e.mass_displacement = {1, 0};
+    e.mass_total_pressure = {-1.0 / 6};
+    e.bound_stress = {1, 0, 0, 1};
+    e.bound_rotation_displacement = {0, -1.0 / 6};
+    e.bound_mass_displacement = {1.0 / 6, 0};
+    expect_face(*grid, d, f, e);
+    EXPECT_EQ(d.stress->row_ptr()[2 * (f + 1)] - d.stress->row_ptr()[2 * f], 0);
+}
+
+// The same in 3d (cell 2 x 1 x 1/2, face x+: |k| = 1/2, N = (1/2, 0, 0), s = +1, delta = 1,
+// w = 6, A = 6, P = 1): Xi = (1, 1, 1), Xi~ = 0, d = 1 / (w |k|) = 1/3, b = 1; R R = diag(0, -1/4,
+// -1/4).
+//   stress, stress_rotation, stress_total_pressure 0; rotation_displacement -R_ab Xi_b: (1, 2)
+//   = 1/2, (2, 1) = -1/2; rotation_rotation -s (R R)_ab / (A |k|) = diag(0, 1/12, 1/12);
+//   solid_mass_displacement N_b Xi_b = (1/2, 0, 0); solid_mass_total_pressure = -1/12;
+//   bound_stress (1, 1, 1); bound_rotation_displacement -R_ab d_b: (1, 2) = 1/6,
+//   (2, 1) = -1/6; bound_mass_displacement N_b d_b = (1/6, 0, 0).
+TEST(Tpsa, HandComputedNeumannFace3d)
+{
+    auto grid = single_cell({1, 1, 1}, {2.0, 1.0, 0.5});
+    const int f = face_on_side(*grid, 0, true);
+    const auto d =
+        tpsa(*grid, std::vector<double>{3.0}, conditions_on_face(*grid, f, {N, N, N}), {});
+    FaceBlocks e;
+    e.stress = std::vector<double>(9, 0.0);
+    e.stress_rotation = std::vector<double>(9, 0.0);
+    e.stress_total_pressure = {0, 0, 0};
+    e.rotation_displacement = {0, 0, 0, 0, 0, 0.5, 0, -0.5, 0};
+    e.rotation_rotation = {0, 0, 0, 0, 1.0 / 12, 0, 0, 0, 1.0 / 12};
+    e.mass_displacement = {0.5, 0, 0};
+    e.mass_total_pressure = {-1.0 / 12};
+    e.bound_stress = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    e.bound_rotation_displacement = {0, 0, 0, 0, 0, 1.0 / 6, 0, -1.0 / 6, 0};
+    e.bound_mass_displacement = {1.0 / 6, 0, 0};
+    expect_face(*grid, d, f, e);
+    EXPECT_EQ(d.stress->row_ptr()[3 * (f + 1)] - d.stress->row_ptr()[3 * f], 0);
+}
+
+// Oblique face of a triangle (0, 0), (4, 0), (0, 3), mu = 1: the hypotenuse has N = (3, 4),
+// |k| = 5, s = +1 and, from the centroid (4/3, 1) to its centre (2, 3/2), delta =
+// (3 * 2/3 + 4 * 1/2) / 5 = 4/5, so w = 5/2 = A. R_hat = (N_y, -N_x) = (4, -3), R_bar = (-4, 3).
+// The closest component to N is y. With types (D, N) it is Neumann, so P = 1; with (N, D) it
+// is Dirichlet, so P = 0 although x is Neumann.
+// Types (D, N): t = (2 |k| mu / delta, 0) = (25/2, 0), Xi = (0, 1), Xi~ = (1, 0), d = (1, 1/(w
+// |k|)) = (1, 2/25), b = (25/2, 1):
+//   stress (-25/2, 0); stress_rotation -[a != N] R_hat_a Xi~_a = (-4, 0);
+//   stress_total_pressure (3, 0); rotation_displacement -R_bar_b Xi_b = (0, -3);
+//   rotation_rotation -s [a != D] R_bar_a R_hat_a / (A |k|) = 9 / (25/2) = 18/25;
+//   solid_mass_displacement N_b Xi_b = (0, 4); solid_mass_total_pressure -s P |k| / A = -2;
+//   bound_stress (25/2, 1); bound_rotation_displacement -R_bar_b d_b = (4, -6/25);
+//   bound_mass_displacement N_b d_b = (3, 8/25).
+TEST(Tpsa, HandComputedObliqueFace2dClosestComponent)
+{
+    auto grid =
+        test_grids::build_grid(2, {{0, 0}, {4, 0}, {0, 3}}, {{0, 1}, {1, 2}, {0, 2}}, {{0, 1, 2}});
+    int f = -1;
+    for (int g = 0; g < grid->num_faces(); ++g)
+        if (grid->face_normal(g)[0] != 0 && grid->face_normal(g)[1] != 0) f = g;
+    ASSERT_GE(f, 0);
+    ASSERT_EQ(grid->sign_of_face_cell(f, 0), 1);
+    ASSERT_NEAR(grid->face_normal(f)[0], 3.0, 1e-14);
+    ASSERT_NEAR(grid->face_normal(f)[1], 4.0, 1e-14);
+    const auto d = tpsa(*grid, std::vector<double>{1.0}, conditions_on_face(*grid, f, {D, N}), {});
+    FaceBlocks e;
+    e.stress = {-12.5, 0, 0, 0};
+    e.stress_rotation = {-4, 0};
+    e.stress_total_pressure = {3, 0};
+    e.rotation_displacement = {0, -3};
+    e.rotation_rotation = {18.0 / 25};
+    e.mass_displacement = {0, 4};
+    e.mass_total_pressure = {-2};
+    e.bound_stress = {12.5, 0, 0, 1};
+    e.bound_rotation_displacement = {4, -6.0 / 25};
+    e.bound_mass_displacement = {3, 8.0 / 25};
+    expect_face(*grid, d, f, e);
+
+    // Types (N, D): the closest component is Dirichlet, so no solid mass stabilisation.
+    const auto swapped =
+        tpsa(*grid, std::vector<double>{1.0}, conditions_on_face(*grid, f, {N, D}), {});
+    const auto mass = to_dense(*swapped.solid_mass_total_pressure);
+    EXPECT_EQ(mass(f, 0), 0.0);
 }
 
 // Oblique face, 2d: N = (0.6, -0.8) * 2 (|k| = 2), s = +1, with types (D, N) and
