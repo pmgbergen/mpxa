@@ -382,13 +382,12 @@ void write_boundary_face(const Grid& grid, int f, double mu, const RotationBlock
             for (int b = 0; b < nr; ++b)
                 m.rotation_rotation.at(f, a, 0, b) = rotation.rotation_rotation[a * nr + b];
     if (stored(m.mass_displacement, f))
-    {
         for (int b = 0; b < nd; ++b) m.mass_displacement.at(f, 0, 0, b) = normal[b] * coef[b].xi;
+    if (stored(m.rotation_displacement, f))
         for (int a = 0; a < nr; ++a)
             for (int b = 0; b < nd; ++b)
                 m.rotation_displacement.at(f, a, 0, b) =
                     -rot.rotation_displacement[a * nd + b] * coef[b].xi;
-    }
 
     // Boundary data g (columns of the face): stress s b g, rotation -Rd d g, solid mass N d g.
     for (int a = 0; a < nd; ++a) m.bound_stress.at(f, a, 0, 0) = sign * coef[a].stress_datum;
