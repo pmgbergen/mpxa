@@ -440,7 +440,7 @@ TEST(TpsaProperties, ListingTheCellsOfFacesInReverseOrderGivesTheSameMatrices)
 // ---------------------------------------------------------------------------
 namespace
 {
-bool is_internal_face(const Grid& grid, int f)
+bool is_internal(const Grid& grid, int f)
 {
     return grid.cells_of_face(f).size() == 2;
 }
@@ -497,7 +497,7 @@ void expect_exact_fluxes(const Grid& grid, double mu, const LinearField& field,
         g = Vec::Zero(nd * nf);
         for (int f = 0; f < nf; ++f)
         {
-            if (is_internal_face(grid, f)) continue;
+            if (is_internal(grid, f)) continue;
             const double s = grid.sign_of_face_cell(f, grid.cells_of_face(f)[0]);
             const auto N = embed(grid.face_normal(f));
             const Vec uf = displacement(grid.face_center(f));
@@ -559,11 +559,6 @@ void expect_exact_fluxes(const Grid& grid, double mu, const LinearField& field,
                 << "tau, face " << f << " component " << k;
         EXPECT_NEAR(ups(f), e.ups, tolerance * scale_ups) << "upsilon, face " << f;
     }
-}
-
-bool is_internal(const Grid& grid, int f)
-{
-    return grid.cells_of_face(f).size() == 2;
 }
 
 std::vector<std::unique_ptr<Grid>> face_orthogonal_grids()
@@ -759,7 +754,7 @@ Conditions random_conditions(const Grid& grid, unsigned seed, bool mixed, bool r
     bool first = true;
     for (int f = 0; f < grid.num_faces(); ++f)
     {
-        if (is_internal_face(grid, f)) continue;
+        if (is_internal(grid, f)) continue;
         if (first)
         {
             first = false;
@@ -798,7 +793,7 @@ TEST(TpsaProperties, ConstantDisplacementWithBoundaryDataIsExactOnEveryFace)
             for (int k = 0; k < nd; ++k) u(nd * c + k) = translation[k];
         for (int f = 0; f < nf; ++f)
             for (int k = 0; k < nd; ++k)
-                if (!is_internal_face(*s.grid, f) && cond.type[nd * f + k] == BC::Dirichlet)
+                if (!is_internal(*s.grid, f) && cond.type[nd * f + k] == BC::Dirichlet)
                     g(nd * f + k) = translation[k];
         const Vec sigma = sys.sigma(u, Vec::Zero(sys.nr * nc), Vec::Zero(nc), g);
         const Vec tau = sys.tau(u, Vec::Zero(sys.nr * nc), g);
@@ -837,7 +832,7 @@ std::vector<BC> exact_conditions_axis_aligned(const Grid& grid, unsigned seed)
     std::vector<BC> bc(size_t(nd) * grid.num_faces(), BC::Dirichlet);
     for (int f = 0; f < grid.num_faces(); ++f)
     {
-        if (is_internal_face(grid, f)) continue;
+        if (is_internal(grid, f)) continue;
         const auto& N = grid.face_normal(f);
         const int normal = int(std::max_element(N.begin(), N.begin() + nd, [](double a, double b)
                                                 { return std::abs(a) < std::abs(b); }) -
@@ -858,7 +853,7 @@ std::vector<BC> one_type_per_face(const Grid& grid, unsigned seed)
     std::vector<BC> bc(size_t(nd) * grid.num_faces(), BC::Dirichlet);
     for (int f = 0; f < grid.num_faces(); ++f)
     {
-        if (is_internal_face(grid, f)) continue;
+        if (is_internal(grid, f)) continue;
         const BC type = pick(gen) ? BC::Neumann : BC::Dirichlet;
         for (int a = 0; a < nd; ++a) bc[nd * f + a] = type;
     }
@@ -982,7 +977,7 @@ TEST(TpsaProperties, RobinWithZeroWeightGivesTheNeumannMatrices)
             if (t == BC::Neumann) t = BC::Robin;
         // Robin faces must have Robin in all components: one type per face above.
         for (int f = 0; f < s.grid->num_faces(); ++f)
-            if (!is_internal_face(*s.grid, f))
+            if (!is_internal(*s.grid, f))
                 for (int a = 1; a < nd; ++a) ASSERT_EQ(robin.type[nd * f], robin.type[nd * f + a]);
         const CellSystem a(*s.grid, s.mu, neumann.type),
             b(*s.grid, s.mu, robin.type, robin.robin_weight);
