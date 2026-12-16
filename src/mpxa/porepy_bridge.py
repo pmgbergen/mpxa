@@ -195,3 +195,32 @@ def convert_bc_to_mpxa(bc: pp.BoundaryCondition) -> dict[int, _mpxa.BoundaryCond
             pass
 
     return bc_map
+
+
+def convert_bc_vectorial_to_mpxa(
+    bc: pp.BoundaryConditionVectorial, nd: int
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Convert PorePy's vectorial displacement conditions to ``_mpxa.tpsa`` arrays.
+
+    Args:
+        bc: Conditions with ``is_dir``, ``is_neu``, ``is_rob`` of shape ``(nd, num_faces)``
+            and ``robin_weight`` of shape ``(nd, nd, num_faces)``.
+        nd: Dimension of the grid.
+
+    Returns:
+        ``(bc_type, robin_weight)``. ``bc_type`` is int32 with ``nd * num_faces``
+        entries; entry ``nd * f + a`` is the ``BoundaryCondition`` code (Dirichlet 0,
+        Neumann 1, Robin 2) of component ``a`` of face ``f``. A face that is neither
+        Robin nor Neumann is Dirichlet, as in PorePy. ``robin_weight`` is the float64
+        diagonal of the Robin weight with the same layout (a copy), or None if no face
+        is Robin.
+    """
+    bc_type = np.zeros((nd, bc.is_dir.shape[1]), dtype=np.int32)
+    bc_type[bc.is_neu[:nd]] = int(_mpxa.BoundaryCondition.Neumann)
+    bc_type[bc.is_rob[:nd]] = int(_mpxa.BoundaryCondition.Robin)
+
+    robin_weight = None
+    if np.any(bc.is_rob[:nd]):
+        diagonal = np.einsum("aaf->af", bc.robin_weight[:nd, :nd, :])
+        robin_weight = np.ascontiguousarray(diagonal.ravel("F"), dtype=float)
+    return np.ascontiguousarray(bc_type.ravel("F")), robin_weight
