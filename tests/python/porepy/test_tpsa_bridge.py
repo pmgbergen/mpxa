@@ -178,6 +178,9 @@ def test_tpsa_ad_has_the_attributes_of_pp_tpsa_ad(shape):
     assert isinstance(actual._discretization, mpxa.Tpsa)
     for name in public:
         assert callable(getattr(actual, name)) == callable(getattr(expected, name))
+        if not callable(getattr(expected, name)):
+            assert getattr(actual, name) == getattr(expected, name), name
+    assert actual._name == expected._name
 
 
 def _solve(cls, sd: pp.Grid, mu, lmbda, bc, bc_values):
@@ -241,6 +244,12 @@ def test_assembled_system_gives_the_same_solution(shape):
     boundary = sd.get_boundary_faces()
     dirichlet = boundary[np.abs(sd.face_normals[0, boundary]) > 0]
     bc = pp.BoundaryConditionVectorial(sd, dirichlet, "dir")
+    # On two Dirichlet faces only the normal component (x) stays
+    # Dirichlet and the others become Neumann: components of one face with different
+    # types.
+    mixed = dirichlet[:2]
+    bc.is_dir[1:, mixed] = False
+    bc.is_neu[1:, mixed] = True
     values = np.zeros((nd, nf))
     values[:, boundary] = rng.uniform(-1.0, 1.0, (nd, boundary.size))
 
