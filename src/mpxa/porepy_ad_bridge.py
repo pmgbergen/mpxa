@@ -352,8 +352,11 @@ class Tpsa(pp.Tpsa):
     ``bound_displacement_rotation_cell``, ``bound_displacement_solid_pressure_cell``).
     ``pp.ad.TpsaAd``, and so the PorePy models, do not use them.
 
-    Grids: 2d and 3d. A 2d grid is used as given (the x and y components of normals,
-    centers and areas), as in ``pp.Tpsa``; it is not rotated into the xy plane.
+    Grids: 2d and 3d. A 2d grid must lie in a plane parallel to the xy plane; it is not
+    rotated into it, as in ``pp.Tpsa``. A 2d grid with a face normal that has a z
+    component is rejected with a ``ValueError``: the stress and rotation entries use the
+    x and y components of the normals only, and ``pp.Tpsa`` is wrong on tilted grids
+    too (pmgbergen/porepy#1873).
 
     Raises:
         NotImplementedError: For a grid that is not 2d or 3d (as ``pp.Tpsa.ndof``), and
@@ -361,7 +364,8 @@ class Tpsa(pp.Tpsa):
             weight that is not diagonal, or Robin mixed with Dirichlet or Neumann on a
             face.
         ValueError: From the C++ checks, for example a non-positive shear modulus,
-            negative Robin weights or a wrong number of cells.
+            negative Robin weights, a wrong number of cells or a 2d grid that is not
+            parallel to the xy plane.
 
     Known limits, reproduced from ``pp.Tpsa`` so that the two agree to round-off
     (PorePy issues pmgbergen/porepy#1868, #1869 and #1870):

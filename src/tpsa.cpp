@@ -503,12 +503,39 @@ void write_internal_face(const Grid& grid, int f, std::span<const double> shear_
     }
 }
 
+/// Rejects a 2d grid that is not parallel to the xy plane.
+///
+/// The 2d stress and rotation entries use only the x and y components of the face
+/// normals. For a grid tilted out of the xy plane these entries are wrong, and so are
+/// the ones PorePy computes (a relative error of 1 - cos(tilt) in stress_rotation,
+/// rotation_displacement and solid_mass_displacement; PorePy raises an IndexError only
+/// from 45 degrees; pmgbergen/porepy#1873). mpxa refuses such grids instead of
+/// returning meaningless matrices.
+///
+/// A grid in a plane z = const has normals with z component exactly zero, and one that
+/// was rotated and rotated back has it at round-off (about 1e-16 of the face area). The
+/// tolerance of 1e-10 times the face area is far above that. A tilt it lets through is
+/// below 1e-10 rad and changes the entries by less than 1e-20 relative.
+void validate_planar_2d(const Grid& grid)
+{
+    constexpr double tolerance = 1e-10;
+    for (int f = 0; f < grid.num_faces(); ++f)
+    {
+        const auto& normal = grid.face_normal(f);
+        if (normal.size() > 2 && std::abs(normal[2]) > tolerance * grid.face_area(f))
+            throw std::invalid_argument(
+                "tpsa: a 2d grid must be parallel to the xy plane, face " + std::to_string(f) +
+                " has a normal with a z component (see pmgbergen/porepy#1873)");
+    }
+}
+
 void validate_input(const Grid& grid, std::span<const double> shear_modulus,
                     std::span<const BoundaryCondition> bc_type,
                     std::span<const double> robin_weight)
 {
     if (grid.dim() != 2 && grid.dim() != 3)
         throw std::invalid_argument("tpsa: grid dimension must be 2 or 3");
+    if (grid.dim() == 2) validate_planar_2d(grid);
     if (static_cast<int>(shear_modulus.size()) != grid.num_cells())
         throw std::invalid_argument("tpsa: one shear modulus per cell is required");
     for (size_t c = 0; c < shear_modulus.size(); ++c)
