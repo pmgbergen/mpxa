@@ -530,11 +530,13 @@ constexpr BC D = BC::Dirichlet, N = BC::Neumann, R = BC::Robin;
 
 // Coefficients of one component (area 2, mu 3, delta 1/2, so w = 2 mu / delta = 12):
 //   Dirichlet: t = 2 * 2 * 3 / (1/2) = 24, Xi = 0, Xi~ = 1, m = 12, d = 1, b = t;
-//   Neumann:   t = 0, Xi = 1, Xi~ = 0, m = 12, d = 1 / (2 * 12), b = 1.
+//   Neumann:   t = 0, Xi = 1, Xi~ = 0, m = 12, d = 1 / (2 * 12), b = 1;
+//   Robin alpha = 6: m = 18, Xi = 12/18, Xi~ = 6/18, t = 2 * 2 * 6 * 3 / (6/2 + 3) = 12,
+//              d = 1 / (2 * 18) + 6 / 18 = 13/36, b = Xi + t.
 TEST(TpsaDetail, BoundaryCoefficientsHandValues)
 {
     using tpsa_detail::boundary_coefficients;
-    const auto dir = boundary_coefficients(2, 3, 0.5, D);
+    const auto dir = boundary_coefficients(2, 3, 0.5, D, 0);
     EXPECT_EQ(dir.transmissibility, 24.0);
     EXPECT_EQ(dir.xi, 0.0);
     EXPECT_EQ(dir.xi_tilde, 1.0);
@@ -542,13 +544,21 @@ TEST(TpsaDetail, BoundaryCoefficientsHandValues)
     EXPECT_EQ(dir.data_weight, 1.0);
     EXPECT_EQ(dir.stress_datum, 24.0);
 
-    const auto neu = boundary_coefficients(2, 3, 0.5, N);
+    const auto neu = boundary_coefficients(2, 3, 0.5, N, 0);
     EXPECT_EQ(neu.transmissibility, 0.0);
     EXPECT_EQ(neu.xi, 1.0);
     EXPECT_EQ(neu.xi_tilde, 0.0);
     EXPECT_EQ(neu.weight, 12.0);
     EXPECT_NEAR(neu.data_weight, 1.0 / 24, 1e-16);
     EXPECT_EQ(neu.stress_datum, 1.0);
+
+    const auto rob = boundary_coefficients(2, 3, 0.5, R, 6);
+    EXPECT_NEAR(rob.transmissibility, 12.0, 1e-14);
+    EXPECT_NEAR(rob.xi, 2.0 / 3, 1e-16);
+    EXPECT_NEAR(rob.xi_tilde, 1.0 / 3, 1e-16);
+    EXPECT_EQ(rob.weight, 18.0);
+    EXPECT_NEAR(rob.data_weight, 13.0 / 36, 1e-16);
+    EXPECT_NEAR(rob.stress_datum, 2.0 / 3 + 12, 1e-14);
 }
 
 TEST(TpsaDetail, ClosestComponentTakesFirstOnTies)
@@ -572,8 +582,8 @@ TEST(TpsaDetail, BoundaryRotationEntriesOblique2d)
     const std::vector<double> normal{1.2, -1.6};
     const auto blocks = rotation_blocks(2, normal);
     const std::vector<BC> types{D, N};
-    const std::vector<BoundaryCoefficients> coef{boundary_coefficients(2, 1.5, 0.5, D),
-                                                 boundary_coefficients(2, 1.5, 0.5, N)};
+    const std::vector<BoundaryCoefficients> coef{boundary_coefficients(2, 1.5, 0.5, D, 0),
+                                                 boundary_coefficients(2, 1.5, 0.5, N, 0)};
     const auto e = boundary_rotation_entries(2, blocks, types, coef, 1.0, 2.0, 4.0);
     EXPECT_NEAR(e.stress_rotation[0], 1.6, 1e-15);
     EXPECT_EQ(e.stress_rotation[1], 0.0);
@@ -595,7 +605,7 @@ TEST(TpsaDetail, BoundaryRotationEntriesOblique3d)
     const auto blocks = rotation_blocks(3, normal);
     const std::vector<BC> types{D, N, D};
     std::vector<BoundaryCoefficients> coef;
-    for (BC type : types) coef.push_back(boundary_coefficients(1, 1.5, 0.5, type));
+    for (BC type : types) coef.push_back(boundary_coefficients(1, 1.5, 0.5, type, 0));
     const auto e = boundary_rotation_entries(3, blocks, types, coef, 1.0, 1.0, 2.0);
     const double stress_rotation[9] = {0, 0, -0.6, 0, 0, 0, 0.6, 0, 0};
     const double rotation_rotation[9] = {0, 0, 0, 0, 0.32, -0.24, 0, 0, 0};
@@ -615,7 +625,7 @@ TEST(Tpsa, AllDirichletOverloadsAgreeBitwise)
         for (size_t c = 0; c < mu.size(); ++c) mu[c] = 1.0 + 0.37 * c;
         const std::vector<BC> bc(size_t(nd) * grid->num_faces(), D);
         const auto a = tpsa(*grid, mu);
-        const auto b = tpsa(*grid, mu, bc);
+        const auto b = tpsa(*grid, mu, bc, {});
         auto ba = blocks(a), bb = blocks(b);
         for (size_t k = 0; k < ba.size(); ++k)
         {
@@ -659,4 +669,78 @@ TEST(Tpsa, ShapesOfBoundaryMatrices)
             ++i;
         }
     }
+}
+
+TEST(TpsaDetail, RobinWithZeroWeightIsNeumannBitwise)
+{
+    using tpsa_detail::boundary_coefficients;
+    for (double mu : {1e-12, 0.3, 7.0, 1e12})
+    {
+        const auto neu = boundary_coefficients(0.7, mu, 0.45, N, 0);
+        const auto rob = boundary_coefficients(0.7, mu, 0.45, R, 0.0);
+        EXPECT_EQ(rob.transmissibility, neu.transmissibility);
+        EXPECT_EQ(rob.xi, neu.xi);
+        EXPECT_EQ(rob.xi_tilde, neu.xi_tilde);
+        EXPECT_EQ(rob.weight, neu.weight);
+        EXPECT_EQ(rob.data_weight, neu.data_weight);
+        EXPECT_EQ(rob.stress_datum, neu.stress_datum);
+    }
+}
+
+TEST(TpsaDetail, BoundaryCoefficientsStayFinite)
+{
+    using tpsa_detail::boundary_coefficients;
+    // Large Robin weights approach Dirichlet, large and small moduli stay finite.
+    for (double mu : {1e-12, 1.0, 1e12})
+        for (double scale : {1e-12, 1.0, 1e12})
+            for (BC type : {D, N, R})
+            {
+                const double w = 2 * mu / 0.5;
+                const auto c = boundary_coefficients(0.3, mu, 0.5, type, scale * w);
+                for (double x : {c.transmissibility, c.xi, c.xi_tilde, c.weight, c.data_weight,
+                                 c.stress_datum})
+                    EXPECT_TRUE(std::isfinite(x)) << "mu " << mu << " scale " << scale;
+                EXPECT_NEAR(c.xi + c.xi_tilde, 1.0, 1e-15);
+            }
+    const auto stiff = boundary_coefficients(1.0, 1.0, 1.0, R, 1e12 * 2.0);
+    EXPECT_NEAR(stiff.xi_tilde, 1.0, 1e-11);
+    EXPECT_NEAR(stiff.transmissibility, 2.0, 1e-10);
+}
+
+TEST(Tpsa, RejectsInvalidBoundaryInput)
+{
+    auto grid = cartesian(2, {2, 1});
+    const std::vector<double> mu{1.0, 1.0};
+    const size_t n = 2 * grid->num_faces();
+    int boundary = -1, internal = -1;
+    for (int f = 0; f < grid->num_faces(); ++f)
+        (grid->cells_of_face(f).size() == 1 ? boundary : internal) = f;
+    const std::vector<BC> dirichlet(n, D);
+    EXPECT_THROW(tpsa(*grid, mu, std::vector<BC>(n - 1, D), {}), std::invalid_argument);
+    EXPECT_THROW(tpsa(*grid, mu, std::vector<BC>(n + 2, D), {}), std::invalid_argument);
+    EXPECT_THROW(tpsa(*grid, mu, dirichlet, std::vector<double>(n - 1, 1.0)),
+                 std::invalid_argument);
+
+    // Robin without weights, with a negative, infinite or NaN weight.
+    auto robin = dirichlet;
+    robin[2 * boundary] = robin[2 * boundary + 1] = R;
+    EXPECT_THROW(tpsa(*grid, mu, robin, {}), std::invalid_argument);
+    for (double bad : {-1.0, std::nan(""), HUGE_VAL})
+    {
+        std::vector<double> alpha(n, 1.0);
+        alpha[2 * boundary + 1] = bad;
+        EXPECT_THROW(tpsa(*grid, mu, robin, alpha), std::invalid_argument) << bad;
+    }
+    // Robin with Dirichlet or Neumann on the same face.
+    for (BC other : {D, N})
+    {
+        auto mixed = robin;
+        mixed[2 * boundary + 1] = other;
+        EXPECT_THROW(tpsa(*grid, mu, mixed, std::vector<double>(n, 1.0)), std::invalid_argument);
+    }
+    // Robin conditions with weight 0 and entries on internal faces are fine.
+    EXPECT_NO_THROW(tpsa(*grid, mu, robin, std::vector<double>(n, 0.0)));
+    auto on_internal = dirichlet;
+    on_internal[2 * internal] = R;
+    EXPECT_NO_THROW(tpsa(*grid, mu, on_internal, {}));
 }

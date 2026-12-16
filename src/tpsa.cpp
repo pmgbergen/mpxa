@@ -1,5 +1,5 @@
-// Two-point stress approximation (TPSA) for linear elasticity with Dirichlet and Neumann
-// conditions per boundary face and component. Notation and equation numbers: Nordbotten
+// Two-point stress approximation (TPSA) for linear elasticity with Dirichlet, Neumann and
+// Robin conditions per boundary face and component. Notation and equation numbers: Nordbotten
 // and Keilegavlen, CAMWA 197 (2025) 259-294.
 //
 // For each face k with area |k|, normal N_k and neighbour cells i (and j), the scheme
@@ -18,10 +18,10 @@
 // (eq. (A2.19)).
 //
 // Boundary faces follow the implementation of PorePy's `Tpsa` (eq. (A2.25)-(A2.28) with the
-// per-component treatment of the conditions given there): a Dirichlet or Neumann condition
-// per component enters through the coefficients of boundary_coefficients(), and the entries
-// of the face are those of the table in discr.h. The boundary data are multiplied by the
-// three bound_* matrices.
+// per-component treatment of the conditions given there): a Dirichlet, Neumann or Robin
+// condition per component enters through the coefficients of boundary_coefficients(), and
+// the entries of the face are those of the table in discr.h. The boundary data are
+// multiplied by the three bound_* matrices.
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -88,7 +88,7 @@ RotationBlocks rotation_blocks(int nd, std::span<const double> normal)
 }
 
 BoundaryCoefficients boundary_coefficients(double area, double mu, double delta,
-                                           BoundaryCondition type)
+                                           BoundaryCondition type, double alpha)
 {
     const double w = 2 * mu / delta;
     switch (type)
@@ -101,9 +101,25 @@ BoundaryCoefficients boundary_coefficients(double area, double mu, double delta,
         case BoundaryCondition::Neumann:
             return {0, 1, 0, w, 1 / (area * w), 1};
         case BoundaryCondition::Robin:
-            break;
+        {
+            const double m = w + alpha;
+            const double xi = w / m;
+            // 2 |k| alpha mu / (alpha delta + mu), written so that no intermediate overflows for
+            // any finite alpha: alpha mu would for alpha near the largest double.
+            const double t = alpha > 0 ? 2 * area * mu / (delta + mu / alpha) : 0.0;
+            return {t, xi, alpha / m, m, 1 / (area * m) + alpha / m, xi + t};
+        }
     }
-    throw std::invalid_argument("tpsa: unsupported boundary condition");
+    throw std::invalid_argument("tpsa: unknown boundary condition");
+}
+
+double boundary_mean_modulus(double area, double mu, double delta, std::span<const double> normal,
+                             std::span<const double> robin_weight)
+{
+    double mean_modulus = 2 * mu / delta;
+    for (size_t a = 0; a < robin_weight.size(); ++a)
+        mean_modulus += robin_weight[a] * (normal[a] / area) * (normal[a] / area);
+    return mean_modulus;
 }
 
 BoundaryRotationEntries boundary_rotation_entries(int nd, const RotationBlocks& blocks,
@@ -322,7 +338,8 @@ struct Matrices
 
 // Writes the entries of boundary face f (one cell, rank 0), see the table in discr.h.
 void write_boundary_face(const Grid& grid, int f, double mu, const RotationBlocks& rot,
-                         std::span<const BoundaryCondition> bc_type, Matrices& m)
+                         std::span<const BoundaryCondition> bc_type,
+                         std::span<const double> robin_weight, Matrices& m)
 {
     const int nd = grid.dim();
     const int nr = num_rotation_components(nd);
@@ -333,10 +350,13 @@ void write_boundary_face(const Grid& grid, int f, double mu, const RotationBlock
     const double sign = grid.sign_of_face_cell(f, cell);
 
     const std::span<const BoundaryCondition> types = bc_type.subspan(size_t(nd) * f, nd);
+    std::span<const double> alpha;
+    if (types[0] == BoundaryCondition::Robin) alpha = robin_weight.subspan(size_t(nd) * f, nd);
     std::array<BoundaryCoefficients, 3> coef;
-    for (int a = 0; a < nd; ++a) coef[a] = boundary_coefficients(area, mu, delta, types[a]);
+    for (int a = 0; a < nd; ++a)
+        coef[a] = boundary_coefficients(area, mu, delta, types[a], alpha.empty() ? 0.0 : alpha[a]);
 
-    const double mean_modulus = 2 * mu / delta;
+    const double mean_modulus = boundary_mean_modulus(area, mu, delta, normal, alpha);
     // The stabilisation of the solid mass flux follows the condition of the component
     // closest to the face normal; it is absent if that component is Dirichlet.
     const bool stabilised = types[closest_component(nd, normal)] != BoundaryCondition::Dirichlet;
@@ -382,7 +402,8 @@ void write_boundary_face(const Grid& grid, int f, double mu, const RotationBlock
 }
 
 void validate_input(const Grid& grid, std::span<const double> shear_modulus,
-                    std::span<const BoundaryCondition> bc_type)
+                    std::span<const BoundaryCondition> bc_type,
+                    std::span<const double> robin_weight)
 {
     if (grid.dim() != 2 && grid.dim() != 3)
         throw std::invalid_argument("tpsa: grid dimension must be 2 or 3");
@@ -396,12 +417,25 @@ void validate_input(const Grid& grid, std::span<const double> shear_modulus,
     const size_t num_entries = size_t(nd) * grid.num_faces();
     if (bc_type.size() != num_entries)
         throw std::invalid_argument("tpsa: one boundary condition per face and component");
+    if (!robin_weight.empty() && robin_weight.size() != num_entries)
+        throw std::invalid_argument("tpsa: one Robin weight per face and component, or none");
     for (int f = 0; f < grid.num_faces(); ++f)
     {
         if (grid.cells_of_face(f).size() != 1) continue;
+        int num_robin = 0;
         for (int a = 0; a < nd; ++a)
-            if (bc_type[nd * f + a] == BoundaryCondition::Robin)
-                throw std::invalid_argument("tpsa: Robin conditions are not supported");
+        {
+            if (bc_type[nd * f + a] != BoundaryCondition::Robin) continue;
+            ++num_robin;
+            if (robin_weight.empty())
+                throw std::invalid_argument("tpsa: Robin conditions need Robin weights");
+            const double alpha = robin_weight[nd * f + a];
+            if (!(alpha >= 0) || !std::isfinite(alpha))
+                throw std::invalid_argument("tpsa: Robin weight must be finite and non-negative");
+        }
+        if (num_robin != 0 && num_robin != nd)
+            throw std::invalid_argument(
+                "tpsa: Robin conditions cannot be mixed with other conditions on a face");
     }
 }
 }  // namespace
@@ -410,13 +444,14 @@ TpsaDiscretization tpsa(const Grid& grid, std::span<const double> shear_modulus)
 {
     const std::vector<BoundaryCondition> bc_type(size_t(grid.dim() == 3 ? 3 : 2) * grid.num_faces(),
                                                  BoundaryCondition::Dirichlet);
-    return tpsa(grid, shear_modulus, bc_type);
+    return tpsa(grid, shear_modulus, bc_type, {});
 }
 
 TpsaDiscretization tpsa(const Grid& grid, std::span<const double> shear_modulus,
-                        std::span<const BoundaryCondition> bc_type)
+                        std::span<const BoundaryCondition> bc_type,
+                        std::span<const double> robin_weight)
 {
-    validate_input(grid, shear_modulus, bc_type);
+    validate_input(grid, shear_modulus, bc_type, robin_weight);
     const int nd = grid.dim();
     const int nr = num_rotation_components(nd);
 
@@ -434,7 +469,7 @@ TpsaDiscretization tpsa(const Grid& grid, std::span<const double> shear_modulus,
 
         if (n_cells == 1)
         {
-            write_boundary_face(grid, f, shear_modulus[cells[0]], rot, bc_type, m);
+            write_boundary_face(grid, f, shear_modulus[cells[0]], rot, bc_type, robin_weight, m);
             continue;
         }
 
