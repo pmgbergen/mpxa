@@ -203,8 +203,9 @@ def convert_bc_vectorial_to_mpxa(
     """Convert PorePy's vectorial displacement conditions to ``_mpxa.tpsa`` arrays.
 
     Args:
-        bc: Conditions with ``is_dir``, ``is_neu``, ``is_rob`` of shape ``(nd, num_faces)``
-            and ``robin_weight`` of shape ``(nd, nd, num_faces)``.
+        bc: Conditions with ``is_dir``, ``is_neu``, ``is_rob`` of shape
+            ``(nd, num_faces)``, ``robin_weight`` of shape ``(nd, nd, num_faces)``
+            and ``basis``.
         nd: Dimension of the grid.
 
     Returns:
@@ -214,7 +215,15 @@ def convert_bc_vectorial_to_mpxa(
         Robin nor Neumann is Dirichlet, as in PorePy. ``robin_weight`` is the float64
         diagonal of the Robin weight with the same layout (a copy), or None if no face
         is Robin.
+
+    Raises:
+        NotImplementedError: As ``pp.Tpsa.discretize``, if the basis is not the
+            identity, if a Robin weight is not diagonal, or if Robin is mixed with
+            Dirichlet or Neumann on a face. The checks are vectorised NumPy over
+            ``nd * num_faces`` entries.
     """
+    _check_supported_conditions(bc)
+
     bc_type = np.zeros((nd, bc.is_dir.shape[1]), dtype=np.int32)
     bc_type[bc.is_neu[:nd]] = int(_mpxa.BoundaryCondition.Neumann)
     bc_type[bc.is_rob[:nd]] = int(_mpxa.BoundaryCondition.Robin)
@@ -224,3 +233,28 @@ def convert_bc_vectorial_to_mpxa(
         diagonal = np.einsum("aaf->af", bc.robin_weight[:nd, :nd, :])
         robin_weight = np.ascontiguousarray(diagonal.ravel("F"), dtype=float)
     return np.ascontiguousarray(bc_type.ravel("F")), robin_weight
+
+
+def _check_supported_conditions(bc: pp.BoundaryConditionVectorial) -> None:
+    """Raise NotImplementedError for conditions that TPSA does not support.
+
+    Mirrors the checks of ``pp.Tpsa.discretize``, which C++ cannot make because it only
+    sees the diagonal. Off-diagonal entries are tested for being non-zero, not for
+    being positive.
+    """
+    n = bc.basis.shape[0]
+    off_diagonal = ~np.eye(n, dtype=bool)
+    if np.any(bc.basis[off_diagonal] != 0) or np.any(
+        np.einsum("aaf->af", bc.basis) != 1
+    ):
+        raise NotImplementedError(
+            "Have not implemented Robin conditions with a non-trivial basis."
+        )
+    if np.any(bc.robin_weight[off_diagonal] != 0):
+        raise NotImplementedError(
+            "Non-diagonal Robin weights have not been implemented."
+        )
+    if np.any(np.any(bc.is_rob, axis=0) & ~np.all(bc.is_rob, axis=0)):
+        raise NotImplementedError(
+            "Mixing Robin with Dirichlet or Neumann conditions is not implemented."
+        )
