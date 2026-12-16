@@ -117,6 +117,43 @@ inline std::unique_ptr<Grid> stretched_cartesian(const std::vector<int>& n)
     return with_moved_nodes(*cart, std::move(nodes));
 }
 
+// The stretched Cartesian grid rotated by 30 degrees (in 2d) or by 30 degrees about the axis
+// (1, 2, 3) (in 3d): face normals oblique to every coordinate axis, face-orthogonal as before.
+inline std::unique_ptr<Grid> rotated_stretched_cartesian(const std::vector<int>& n)
+{
+    const int nd = n.size();
+    auto cart = Grid::create_cartesian_grid(nd, n, std::vector<double>(nd, 1.0));
+    auto nodes = cart->nodes();
+    const double amplitude[3] = {0.15, 0.10, 0.12};
+    for (auto& node : nodes)
+        for (int d = 0; d < nd; ++d) node[d] += amplitude[d] * std::sin(M_PI * node[d]);
+    // Rodrigues' formula: R = I + sin(a) K + (1 - cos(a)) K^2, K the cross product matrix.
+    const double angle = M_PI / 6;
+    double axis[3] = {0, 0, 1};
+    if (nd == 3)
+    {
+        const double norm = std::sqrt(14.0);
+        axis[0] = 1 / norm;
+        axis[1] = 2 / norm;
+        axis[2] = 3 / norm;
+    }
+    const double K[3][3] = {{0, -axis[2], axis[1]}, {axis[2], 0, -axis[0]}, {-axis[1], axis[0], 0}};
+    double R[3][3];
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+        {
+            double k2 = 0;
+            for (int l = 0; l < 3; ++l) k2 += K[i][l] * K[l][j];
+            R[i][j] = (i == j ? 1.0 : 0.0) + std::sin(angle) * K[i][j] + (1 - std::cos(angle)) * k2;
+        }
+    for (auto& node : nodes)
+    {
+        const double x[3] = {node[0], node[1], nd == 3 ? node[2] : 0.0};
+        for (int i = 0; i < nd; ++i) node[i] = R[i][0] * x[0] + R[i][1] * x[1] + R[i][2] * x[2];
+    }
+    return with_moved_nodes(*cart, std::move(nodes));
+}
+
 // Hexahedral grid on the unit cube with n cells per direction whose interior nodes are
 // moved by a smooth field, so that the internal faces are non-planar quadrilaterals:
 //   x_d += a h sin(2 pi (c_d1 x_1 + c_d2 x_2 + c_d3 x_3) + phi_d),  h = 1 / n, a = 0.2,

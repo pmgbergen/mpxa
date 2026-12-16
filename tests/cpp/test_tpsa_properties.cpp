@@ -76,12 +76,20 @@ struct CellSystem
     int nd, nr;
     Mat stress, stress_rotation, stress_total_pressure, rotation_displacement, rotation_rotation,
         solid_mass_displacement, solid_mass_total_pressure;
+    Mat bound_stress, bound_rotation_displacement, bound_mass_displacement;
     Mat div_u, div_r, div_p;
 
-    CellSystem(const Grid& g, const std::vector<double>& shear_modulus)
+    // Homogeneous Dirichlet conditions, or the given conditions per face and component
+    // (and Robin weights).
+    CellSystem(const Grid& g, const std::vector<double>& shear_modulus,
+               const std::vector<BoundaryCondition>& bc = {},
+               const std::vector<double>& robin_weight = {})
         : grid(g), mu(shear_modulus), nd(g.dim()), nr(num_rotation_components(g.dim()))
     {
-        const auto d = tpsa(g, mu);
+        const auto d = bc.empty() ? tpsa(g, mu) : tpsa(g, mu, bc, robin_weight);
+        bound_stress = dense(*d.bound_stress);
+        bound_rotation_displacement = dense(*d.bound_rotation_displacement);
+        bound_mass_displacement = dense(*d.bound_mass_displacement);
         stress = dense(*d.stress);
         stress_rotation = dense(*d.stress_rotation);
         stress_total_pressure = dense(*d.stress_total_pressure);
@@ -94,17 +102,25 @@ struct CellSystem
         div_p = divergence(g, 1);
     }
 
-    Vec sigma(const Vec& u, const Vec& r, const Vec& p) const
+    // The face fluxes for cell values u, r, p and boundary data g (nd per face, as the
+    // matrices of the discretization; zero by default).
+    Vec sigma(const Vec& u, const Vec& r, const Vec& p, const Vec& g = Vec()) const
     {
-        return stress * u + stress_rotation * r + stress_total_pressure * p;
+        Vec out = stress * u + stress_rotation * r + stress_total_pressure * p;
+        if (g.size() > 0) out += bound_stress * g;
+        return out;
     }
-    Vec tau(const Vec& u, const Vec& r) const
+    Vec tau(const Vec& u, const Vec& r, const Vec& g = Vec()) const
     {
-        return rotation_displacement * u + rotation_rotation * r;
+        Vec out = rotation_displacement * u + rotation_rotation * r;
+        if (g.size() > 0) out += bound_rotation_displacement * g;
+        return out;
     }
-    Vec upsilon(const Vec& u, const Vec& p) const
+    Vec upsilon(const Vec& u, const Vec& p, const Vec& g = Vec()) const
     {
-        return solid_mass_displacement * u + solid_mass_total_pressure * p;
+        Vec out = solid_mass_displacement * u + solid_mass_total_pressure * p;
+        if (g.size() > 0) out += bound_mass_displacement * g;
+        return out;
     }
 
     // Left-hand sides of the three cell equations (3.9) for the given cell values.
@@ -424,6 +440,11 @@ TEST(TpsaProperties, ListingTheCellsOfFacesInReverseOrderGivesTheSameMatrices)
 // ---------------------------------------------------------------------------
 namespace
 {
+bool is_internal_face(const Grid& grid, int f)
+{
+    return grid.cells_of_face(f).size() == 2;
+}
+
 // A displacement u(x) = A x + b with constant rotation variable r (one component in 2d, a
 // vector in 3d) and constant solid pressure p.
 struct LinearField
@@ -442,11 +463,16 @@ struct LinearField
 // In 2d the rotation variable and tau are the third components of the embedded vectors.
 // The tolerance is relative to the largest exact value of each quantity; for the stress at
 // least 2 mu |A| |k|, which is the scale of its terms when they cancel (rigid rotation).
+//
+// With `bc` (a condition per face and component, Dirichlet or Neumann), the boundary data are
+// taken from the field: u(x_k) for Dirichlet and s_k sigma_k for Neumann, the outward
+// traction through the face (the sign s_k of the face in its cell, sigma_k as above).
 void expect_exact_fluxes(const Grid& grid, double mu, const LinearField& field,
-                         const std::function<bool(int)>& use, double tolerance)
+                         const std::function<bool(int)>& use, double tolerance,
+                         const std::vector<BoundaryCondition>& bc = {})
 {
     const std::vector<double> mus(grid.num_cells(), mu);
-    const CellSystem sys(grid, mus);
+    const CellSystem sys(grid, mus, bc);
     const int nd = sys.nd, nr = sys.nr, nc = grid.num_cells(), nf = grid.num_faces();
     auto displacement = [&](const std::vector<double>& x)
     {
@@ -464,7 +490,29 @@ void expect_exact_fluxes(const Grid& grid, double mu, const LinearField& field,
         u.segment(nd * c, nd) = displacement(grid.cell_center(c));
         for (int k = 0; k < nr; ++k) r(nr * c + k) = field.r[nd == 3 ? k : 2];
     }
-    const Vec sigma = sys.sigma(u, r, p), tau = sys.tau(u, r), ups = sys.upsilon(u, p);
+    // Boundary data from the field.
+    Vec g;
+    if (!bc.empty())
+    {
+        g = Vec::Zero(nd * nf);
+        for (int f = 0; f < nf; ++f)
+        {
+            if (is_internal_face(grid, f)) continue;
+            const double s = grid.sign_of_face_cell(f, grid.cells_of_face(f)[0]);
+            const auto N = embed(grid.face_normal(f));
+            const Vec uf = displacement(grid.face_center(f));
+            const auto rxN = cross(field.r, N);
+            for (int i = 0; i < nd; ++i)
+            {
+                double an = 0;
+                for (int j = 0; j < nd; ++j) an += field.A(i, j) * N[j];
+                const double sigma_i = 2 * mu * an + rxN[i] + field.p * N[i];
+                g(nd * f + i) =
+                    bc[nd * f + i] == BoundaryCondition::Dirichlet ? uf(i) : s * sigma_i;
+            }
+        }
+    }
+    const Vec sigma = sys.sigma(u, r, p, g), tau = sys.tau(u, r, g), ups = sys.upsilon(u, p, g);
 
     struct Exact
     {
@@ -679,5 +727,308 @@ TEST(TpsaProperties, StressAcrossMaterialJumpIsExact)
             if (std::abs(N[0]) > 0) ++x_faces;
         }
         EXPECT_GT(x_faces, 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Boundary conditions
+// ---------------------------------------------------------------------------
+namespace
+{
+using BC = BoundaryCondition;
+
+// Conditions per face and component chosen pseudo-randomly: Dirichlet, Neumann (and Robin)
+// per face; with `mixed`, a different type for each component of a boundary face. Robin
+// weights are positive and differ between components. At least one boundary face is
+// Dirichlet in all components, so that the operators are definite.
+struct Conditions
+{
+    std::vector<BC> type;
+    std::vector<double> robin_weight;
+};
+
+Conditions random_conditions(const Grid& grid, unsigned seed, bool mixed, bool robin)
+{
+    const int nd = grid.dim();
+    std::mt19937 gen(seed);
+    std::uniform_int_distribution<int> pick(0, robin ? 2 : 1);
+    std::uniform_real_distribution<double> weight(0.1, 10.0);
+    Conditions c{std::vector<BC>(size_t(nd) * grid.num_faces(), BC::Dirichlet),
+                 std::vector<double>(size_t(nd) * grid.num_faces(), 0.0)};
+    const BC types[3] = {BC::Dirichlet, BC::Neumann, BC::Robin};
+    bool first = true;
+    for (int f = 0; f < grid.num_faces(); ++f)
+    {
+        if (is_internal_face(grid, f)) continue;
+        if (first)
+        {
+            first = false;
+            continue;  // Dirichlet
+        }
+        const BC face_type = types[pick(gen)];
+        for (int a = 0; a < nd; ++a)
+        {
+            // Robin is all or nothing on a face.
+            const BC type = (mixed && face_type != BC::Robin) ? types[pick(gen) % 2] : face_type;
+            c.type[nd * f + a] = type;
+            if (type == BC::Robin) c.robin_weight[nd * f + a] = weight(gen);
+        }
+    }
+    if (!robin) c.robin_weight.clear();
+    return c;
+}
+}  // namespace
+
+// A constant displacement u with Dirichlet data u and Neumann data 0 gives zero stress on
+// every face, and the exact rotation flux tau = u x N and mass flux upsilon = u . N: on each
+// component the face value of the displacement is u, whatever the condition. This holds for
+// any grid and any mix of Dirichlet and Neumann components, also for oblique faces, mixed
+// faces and non-planar faces (it is an algebraic identity of the entries).
+TEST(TpsaProperties, ConstantDisplacementWithBoundaryDataIsExactOnEveryFace)
+{
+    for (const auto& s : all_sources())
+    {
+        SCOPED_TRACE(s.name);
+        const int nd = s.grid->dim(), nc = s.grid->num_cells(), nf = s.grid->num_faces();
+        const auto cond = random_conditions(*s.grid, 17, true, false);
+        const CellSystem sys(*s.grid, s.mu, cond.type);
+        const double translation[3] = {0.7, -1.3, 2.1};
+        Vec u(nd * nc), g = Vec::Zero(nd * nf);
+        for (int c = 0; c < nc; ++c)
+            for (int k = 0; k < nd; ++k) u(nd * c + k) = translation[k];
+        for (int f = 0; f < nf; ++f)
+            for (int k = 0; k < nd; ++k)
+                if (!is_internal_face(*s.grid, f) && cond.type[nd * f + k] == BC::Dirichlet)
+                    g(nd * f + k) = translation[k];
+        const Vec sigma = sys.sigma(u, Vec::Zero(sys.nr * nc), Vec::Zero(nc), g);
+        const Vec tau = sys.tau(u, Vec::Zero(sys.nr * nc), g);
+        const Vec ups = sys.upsilon(u, Vec::Zero(nc), g);
+        const double stress_scale = 2.1 * max_abs(sys.stress);
+        for (int f = 0; f < nf; ++f)
+        {
+            const auto N = embed(s.grid->face_normal(f));
+            const auto uxN = cross(embed(std::vector<double>(translation, translation + nd)), N);
+            const double scale = 2.1 * s.grid->face_area(f);
+            for (int k = 0; k < nd; ++k)
+                EXPECT_NEAR(sigma(nd * f + k), 0.0, 1e-12 * stress_scale) << "face " << f;
+            for (int k = 0; k < sys.nr; ++k)
+                EXPECT_NEAR(tau(sys.nr * f + k), uxN[nd == 3 ? k : 2], 1e-12 * scale)
+                    << "face " << f;
+            EXPECT_NEAR(ups(f),
+                        translation[0] * N[0] + translation[1] * N[1] +
+                            (nd == 3 ? translation[2] * N[2] : 0.0),
+                        1e-12 * scale)
+                << "face " << f;
+        }
+    }
+}
+
+namespace
+{
+// Conditions for a grid with axis-aligned faces for which PorePy's scheme reproduces a linear
+// displacement exactly (records/notes/tpsa.md): one type per face and component in 2d; in 3d
+// the two tangential components of a face have the same type, the normal component any.
+std::vector<BC> exact_conditions_axis_aligned(const Grid& grid, unsigned seed)
+{
+    const int nd = grid.dim();
+    std::mt19937 gen(seed);
+    std::uniform_int_distribution<int> pick(0, 1);
+    const BC types[2] = {BC::Dirichlet, BC::Neumann};
+    std::vector<BC> bc(size_t(nd) * grid.num_faces(), BC::Dirichlet);
+    for (int f = 0; f < grid.num_faces(); ++f)
+    {
+        if (is_internal_face(grid, f)) continue;
+        const auto& N = grid.face_normal(f);
+        const int normal = int(std::max_element(N.begin(), N.begin() + nd, [](double a, double b)
+                                                { return std::abs(a) < std::abs(b); }) -
+                               N.begin());
+        const BC tangential = types[pick(gen)];
+        for (int a = 0; a < nd; ++a) bc[nd * f + a] = a == normal ? types[pick(gen)] : tangential;
+        if (nd == 2) bc[nd * f + (1 - normal)] = types[pick(gen)];
+    }
+    return bc;
+}
+
+// The same conditions for all components of a face (valid for oblique faces too).
+std::vector<BC> one_type_per_face(const Grid& grid, unsigned seed)
+{
+    const int nd = grid.dim();
+    std::mt19937 gen(seed);
+    std::uniform_int_distribution<int> pick(0, 1);
+    std::vector<BC> bc(size_t(nd) * grid.num_faces(), BC::Dirichlet);
+    for (int f = 0; f < grid.num_faces(); ++f)
+    {
+        if (is_internal_face(grid, f)) continue;
+        const BC type = pick(gen) ? BC::Neumann : BC::Dirichlet;
+        for (int a = 0; a < nd; ++a) bc[nd * f + a] = type;
+    }
+    return bc;
+}
+
+LinearField random_linear_field(int nd, unsigned seed)
+{
+    LinearField field{Mat(nd, nd), std::vector<double>(nd), {0.4, -0.9, 1.7}, 0.6};
+    std::mt19937 gen(seed);
+    std::uniform_real_distribution<double> dist(-1.0, 1.0);
+    for (int i = 0; i < nd; ++i)
+    {
+        field.b[i] = dist(gen);
+        for (int j = 0; j < nd; ++j) field.A(i, j) = dist(gen);
+    }
+    return field;
+}
+}  // namespace
+
+// A linear displacement with constant r and p, with Dirichlet data u and Neumann data from
+// the exact stress, is reproduced on all faces by the stress, rotation and solid mass
+// fluxes, in the cases where PorePy's scheme is exact for it: axis-aligned faces with mixed
+// conditions in 2d, and in 3d with the same type in the two tangential components (rollers,
+// normal Neumann with tangential Dirichlet), and one type per face on oblique faces.
+// Not tested, because the scheme (PorePy's) is not exact there: oblique faces with mixed
+// conditions, and axis-aligned 3d faces whose tangential components mix Dirichlet and
+// Neumann (see records/notes/tpsa.md, and the mpxa issue that reminds of PorePy's limits).
+TEST(TpsaProperties, ExactFluxesWithMixedConditionsOnAxisAlignedFaces)
+{
+    const double mu = 2.5;
+    unsigned seed = 3;
+    for (const auto& grid : face_orthogonal_grids())
+    {
+        const int nd = grid->dim();
+        SCOPED_TRACE("dimension " + std::to_string(nd) + ", " + std::to_string(grid->num_cells()) +
+                     " cells");
+        const auto field = random_linear_field(nd, 11);
+        const auto bc = exact_conditions_axis_aligned(*grid, seed++);
+        int dirichlet = 0, neumann = 0, mixed_faces = 0;
+        for (int f = 0; f < grid->num_faces(); ++f)
+        {
+            if (is_internal(*grid, f)) continue;
+            bool has_d = false, has_n = false;
+            for (int a = 0; a < nd; ++a)
+            {
+                has_d = has_d || bc[nd * f + a] == BC::Dirichlet;
+                has_n = has_n || bc[nd * f + a] == BC::Neumann;
+            }
+            dirichlet += has_d;
+            neumann += has_n;
+            mixed_faces += has_d && has_n;
+        }
+        EXPECT_GT(dirichlet, 0);
+        EXPECT_GT(neumann, 0);
+        EXPECT_GT(mixed_faces, 0);
+        expect_exact_fluxes(*grid, mu, field, [](int) { return true; }, 1e-12, bc);
+    }
+}
+
+TEST(TpsaProperties, ExactFluxesWithOneTypePerFaceOnObliqueFaces)
+{
+    const double mu = 2.5;
+    unsigned seed = 5;
+    for (const auto& n : std::vector<std::vector<int>>{{5, 4}, {4, 3, 4}})
+    {
+        const auto grid = test_grids::rotated_stretched_cartesian(n);
+        const int nd = grid->dim();
+        SCOPED_TRACE("dimension " + std::to_string(nd));
+        const auto field = random_linear_field(nd, 12);
+        const auto bc = one_type_per_face(*grid, seed++);
+        expect_exact_fluxes(*grid, mu, field, [](int) { return true; }, 1e-12, bc);
+    }
+}
+
+// Lemma 5.9 with Neumann and Robin faces: the divergence of the stress is symmetric and
+// negative definite (some face is Dirichlet), the divergence of the solid mass flux
+// symmetric and negative semi-definite, and, with the same type in all components of a face,
+// the divergence of the rotation-rotation flux symmetric.
+TEST(TpsaProperties, OperatorsAreSymmetricWithNeumannAndRobinFaces)
+{
+    for (const auto& s : all_sources())
+    {
+        SCOPED_TRACE(s.name);
+        for (bool mixed : {false, true})
+        {
+            SCOPED_TRACE(mixed ? "mixed" : "one type per face");
+            const auto cond = random_conditions(*s.grid, 29, mixed, !mixed);
+            const CellSystem sys(*s.grid, s.mu, cond.type, cond.robin_weight);
+            const Mat a = sys.div_u * sys.stress;
+            EXPECT_LE(relative_difference(a, a.transpose()), 1e-12);
+            const Eigen::SelfAdjointEigenSolver<Mat> eig(0.5 * (a + a.transpose()));
+            EXPECT_LT(eig.eigenvalues().maxCoeff(), -1e-12 * max_abs(a));
+
+            const Mat m = sys.div_p * sys.solid_mass_total_pressure;
+            EXPECT_LE(relative_difference(m, m.transpose()), 1e-12);
+            const Eigen::SelfAdjointEigenSolver<Mat> eig_m(0.5 * (m + m.transpose()));
+            EXPECT_LE(eig_m.eigenvalues().maxCoeff(), 1e-12 * max_abs(m));
+
+            if (!mixed)
+            {
+                const Mat rr = sys.div_r * sys.rotation_rotation;
+                EXPECT_LE(relative_difference(rr, rr.transpose()), 1e-12);
+            }
+        }
+    }
+}
+
+// Robin with weight 0 is the Neumann condition: the same entries in all ten matrices (the
+// pattern differs: Robin faces store all blocks).
+TEST(TpsaProperties, RobinWithZeroWeightGivesTheNeumannMatrices)
+{
+    for (const auto& s : all_sources())
+    {
+        SCOPED_TRACE(s.name);
+        const int nd = s.grid->dim();
+        const auto neumann = random_conditions(*s.grid, 31, false, false);
+        auto robin = neumann;
+        robin.robin_weight.assign(neumann.type.size(), 0.0);
+        for (auto& t : robin.type)
+            if (t == BC::Neumann) t = BC::Robin;
+        // Robin faces must have Robin in all components: one type per face above.
+        for (int f = 0; f < s.grid->num_faces(); ++f)
+            if (!is_internal_face(*s.grid, f))
+                for (int a = 1; a < nd; ++a) ASSERT_EQ(robin.type[nd * f], robin.type[nd * f + a]);
+        const CellSystem a(*s.grid, s.mu, neumann.type),
+            b(*s.grid, s.mu, robin.type, robin.robin_weight);
+        EXPECT_EQ(relative_difference(a.stress, b.stress, 1.0), 0.0);
+        EXPECT_EQ(relative_difference(a.stress_rotation, b.stress_rotation, 1.0), 0.0);
+        EXPECT_EQ(relative_difference(a.stress_total_pressure, b.stress_total_pressure, 1.0), 0.0);
+        EXPECT_EQ(relative_difference(a.rotation_displacement, b.rotation_displacement, 1.0), 0.0);
+        EXPECT_EQ(relative_difference(a.rotation_rotation, b.rotation_rotation, 1.0), 0.0);
+        EXPECT_EQ(relative_difference(a.solid_mass_displacement, b.solid_mass_displacement, 1.0),
+                  0.0);
+        EXPECT_EQ(
+            relative_difference(a.solid_mass_total_pressure, b.solid_mass_total_pressure, 1.0),
+            0.0);
+        EXPECT_EQ(relative_difference(a.bound_stress, b.bound_stress, 1.0), 0.0);
+        EXPECT_EQ(
+            relative_difference(a.bound_rotation_displacement, b.bound_rotation_displacement, 1.0),
+            0.0);
+        EXPECT_EQ(relative_difference(a.bound_mass_displacement, b.bound_mass_displacement, 1.0),
+                  0.0);
+    }
+}
+
+TEST(TpsaProperties, ListingTheCellsInReverseOrderGivesTheSameMatricesWithConditions)
+{
+    for (const auto& s : all_sources())
+    {
+        SCOPED_TRACE(s.name);
+        const auto reversed = with_reversed_cell_order(*s.grid);
+        const auto cond = random_conditions(*s.grid, 41, true, false);
+        const auto robin = random_conditions(*s.grid, 43, false, true);
+        for (const Conditions* c : {&cond, &robin})
+        {
+            const CellSystem a(*s.grid, s.mu, c->type, c->robin_weight);
+            const CellSystem b(*reversed, s.mu, c->type, c->robin_weight);
+            for (const auto& [x, y] : std::vector<std::pair<const Mat*, const Mat*>>{
+                     {&a.stress, &b.stress},
+                     {&a.stress_rotation, &b.stress_rotation},
+                     {&a.stress_total_pressure, &b.stress_total_pressure},
+                     {&a.rotation_displacement, &b.rotation_displacement},
+                     {&a.rotation_rotation, &b.rotation_rotation},
+                     {&a.solid_mass_displacement, &b.solid_mass_displacement},
+                     {&a.solid_mass_total_pressure, &b.solid_mass_total_pressure},
+                     {&a.bound_stress, &b.bound_stress},
+                     {&a.bound_rotation_displacement, &b.bound_rotation_displacement},
+                     {&a.bound_mass_displacement, &b.bound_mass_displacement}})
+                EXPECT_LE(relative_difference(*x, *y), 1e-14);
+        }
     }
 }
