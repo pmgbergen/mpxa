@@ -2,8 +2,8 @@
 // two-point stencil, the symmetries of Lemma 5.9, translation invariance, exactness for
 // linear displacements (including rigid rotations) on face-orthogonal grids and across a
 // material jump. The face matrices are assembled into the cell system (3.9) with the
-// divergence of the grid. All tests run on every grid of the PorePy reference data and on
-// grids built in C++.
+// divergence of the grid. All tests run on grids built in C++; the PorePy grids are
+// covered by tests/python/porepy/test_tpsa.py.
 #include <gtest/gtest.h>
 
 #include <Eigen/Dense>
@@ -17,7 +17,7 @@
 #include "../../include/discr.h"
 #include "../../include/tpsa_detail.h"
 #include "hand_built_grids.h"
-#include "tpsa_reference.h"
+#include "tpsa_dense.h"
 
 namespace
 {
@@ -26,7 +26,7 @@ using Vec = Eigen::VectorXd;
 
 Mat dense(const CompressedDataStorage<double>& m)
 {
-    const auto d = tpsa_reference::to_dense(m);
+    const auto d = tpsa_dense::to_dense(m);
     Mat out(d.rows, d.cols);
     for (int i = 0; i < d.rows; ++i)
         for (int j = 0; j < d.cols; ++j) out(i, j) = d(i, j);
@@ -180,17 +180,11 @@ std::vector<double> random_mu(int n, unsigned seed, bool contrast)
     return mu;
 }
 
-// Every grid of the reference data (PorePy geometry, 21 cases) and the grids built in C++
-// (geometry from compute_geometry; the perturbed hexahedra have non-planar faces), each
-// with a constant and a contrasting shear modulus.
+// The grids built in C++ (geometry from compute_geometry; the perturbed hexahedra have
+// non-planar faces), each with a constant and a contrasting shear modulus.
 std::vector<Source> all_sources()
 {
     std::vector<Source> sources;
-    for (const auto& name : tpsa_reference::case_names())
-    {
-        auto c = tpsa_reference::read_case(name);
-        sources.push_back({"reference " + name, std::move(c.grid), std::move(c.mu)});
-    }
     for (bool contrast : {false, true})
     {
         const std::string tag = contrast ? " (contrast)" : " (constant)";

@@ -1,5 +1,5 @@
 // Tests of the two-point stress approximation: hand-computed values on two-cell grids,
-// shapes and CSR invariants, and comparison with PorePy's `Tpsa` (reference files).
+// shapes and CSR invariants.
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -8,10 +8,10 @@
 #include "../../include/discr.h"
 #include "../../include/tpsa_detail.h"
 #include "hand_built_grids.h"
-#include "tpsa_reference.h"
+#include "tpsa_dense.h"
 
-using tpsa_reference::Dense;
-using tpsa_reference::to_dense;
+using tpsa_dense::Dense;
+using tpsa_dense::to_dense;
 
 namespace
 {
@@ -212,61 +212,6 @@ TEST(Tpsa, ShapesAndCsrInvariants)
             ++i;
         }
         EXPECT_EQ(d.rotation_rotation->data().size(), 0u);
-    }
-}
-
-TEST(Tpsa, MatchesPorePy)
-{
-    for (const auto& name : tpsa_reference::case_names())
-    {
-        SCOPED_TRACE(name);
-        auto ref = tpsa_reference::read_case(name);
-        const auto d = tpsa(*ref.grid, ref.mu);
-        for (const auto& [key, m] : blocks(d))
-        {
-            SCOPED_TRACE(key);
-            EXPECT_LE(
-                tpsa_reference::max_row_relative_difference(to_dense(*m), ref.matrices.at(key)),
-                1e-12);
-        }
-    }
-}
-
-// The conditions of a reference case with boundary conditions: PorePy's types (0 Dirichlet,
-// 1 Neumann, 2 Robin, -1 internal face, which has no condition) as the enum.
-std::vector<BoundaryCondition> to_conditions(const std::vector<int>& types)
-{
-    std::vector<BoundaryCondition> bc;
-    for (int t : types)
-        bc.push_back(t == 1   ? BoundaryCondition::Neumann
-                     : t == 2 ? BoundaryCondition::Robin
-                              : BoundaryCondition::Dirichlet);
-    return bc;
-}
-
-// All ten matrices, all entries, including Robin conditions (PorePy's own formulas).
-TEST(Tpsa, MatchesPorePyWithBoundaryConditions)
-{
-    for (const auto& name : tpsa_reference::bc_case_names())
-    {
-        SCOPED_TRACE(name);
-        auto ref = tpsa_reference::read_case(name);
-        ASSERT_TRUE(ref.has_bc);
-        const bool robin =
-            std::find(ref.bc_type.begin(), ref.bc_type.end(), 2) != ref.bc_type.end();
-        const auto bc = to_conditions(ref.bc_type);
-        const auto d =
-            tpsa(*ref.grid, ref.mu, bc,
-                 robin ? std::span<const double>(ref.robin_weight) : std::span<const double>());
-        auto all = blocks(d);
-        for (const auto& b : bound_blocks(d)) all.push_back(b);
-        for (const auto& [key, m] : all)
-        {
-            SCOPED_TRACE(key);
-            EXPECT_LE(tpsa_reference::max_row_relative_difference(to_dense(*m),
-                                                                  ref.matrices.at(key), 1e-15),
-                      1e-12);
-        }
     }
 }
 
