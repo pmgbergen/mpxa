@@ -2,7 +2,7 @@
 problem (1.14), (1.15) of Nordbotten and Keilegavlen, CAMWA 197 (2025) 259-294, with
 the right-hand sides derived symbolically.
 
-Solutions (zero displacement on the boundary of the unit square or cube):
+Solutions (zero displacement on the boundary of the unit square or cube, except MS3):
   MS1: u of eq. (6.1) (in 2d u = (d_2 psi, -d_1 psi), psi = sin^2(pi x_1) sin^2(pi x_2)),
        r of eq. (6.1) (in 2d r = 100 x_1 (1 - x_1) sin(pi x_2)), p = 0.
   MS2: u and r of MS1, p = prod_i cos(pi x_i).
@@ -18,13 +18,23 @@ f^p = -p / lambda; the script checks div u = 0.
        interface planes and grad g, r, p are continuous. The right-hand sides divided by mu are
          f^u = div(2 grad g + S* r + p I)      (independent of mu),
          f^r = (div(S* g) - r) / mu,  f^p = div(g) / mu - p / lambda.
+  MS3: a smooth solution that is non-zero on every side of the domain, for non-homogeneous
+       Dirichlet and Neumann data, with p != 0 and div u != 0 (so f^p = div u - p / lambda):
+       2d  u = (sin(2 x_0 + x_1) + x_1 / 2, cos(x_0 - 2 x_1) + x_0^2 / 3),
+           r = x_0 + cos(x_0 + x_1),  p = 2 + cos(x_0 + 2 x_1);
+       3d  u = (sin(2 x_0 + x_1 + x_2) + x_1 / 2, cos(x_0 - 2 x_1 + x_2) + x_0 x_2 / 3,
+                sin(x_0 + x_1 - 2 x_2) + x_0^2 / 3),
+           r = (x_0 + cos(x_1 + x_2), x_1 + sin(x_2 + x_0), x_2 + cos(x_0 + x_1)),
+           p = 2 + cos(x_0 + 2 x_1 + x_2).
 All solutions emit g (the displacement times mu; g = u for mu = 1), r, p and the mu-free
 parts
   force_displacement = div(2 grad g + S* r + p I),
   force_rotation     = div(S* g) - r,
   div_displacement   = div g,
+  stress             = 2 grad g + S* r + p I  (nd x nd, row major: component i, l at nd i + l),
 so that for a shear modulus mu in a region the test uses u = g / mu, f^u, f^r = force_rotation / mu
-and f^p = div_displacement / mu - p / lambda.
+and f^p = div_displacement / mu - p / lambda. The stress is sigma = 2 mu grad u + S* r + p I
+for every shear modulus (mu grad u = grad g), so Neumann data are sigma n for any mu.
 
 The right-hand sides are
   f^u = div(2 mu grad u + S* r + p I),  f^r = div(S* u) - r / mu,
@@ -47,7 +57,7 @@ def levi_civita(i, j, k):
 
 
 def solution(nd, kind):
-    """Returns (x, g, r, p) of MS1, MS2 or HET ('g' is u for MS1 and MS2)."""
+    """Returns (x, g, r, p) of MS1, MS2, MS3 or HET ('g' is u for MS1, MS2 and MS3)."""
     with_pressure = kind != "ms1"
     x = sp.symbols(f"x0:{nd}")
     if kind == "het":
@@ -58,6 +68,8 @@ def solution(nd, kind):
         _, _, r, p = solution(nd, "ms2")
         # The symbols of the recursive call are the same objects (same names).
         return x, g, r, p
+    if kind == "ms3":
+        return ms3(nd, x)
     if nd == 2:
         psi = sp.sin(PI * x[0]) ** 2 * sp.sin(PI * x[1]) ** 2
         u = sp.Matrix([sp.diff(psi, x[1]), -sp.diff(psi, x[0])])
@@ -83,6 +95,34 @@ def solution(nd, kind):
         )
         pressure = sp.cos(PI * x[0]) * sp.cos(PI * x[1]) * sp.cos(PI * x[2])
     p = pressure if with_pressure else sp.Integer(0)
+    return x, u, r, p
+
+
+def ms3(nd, x):
+    """Returns (x, u, r, p) of MS3, see the module docstring."""
+    sin, cos = sp.sin, sp.cos
+    half, third = sp.Rational(1, 2), sp.Rational(1, 3)
+    if nd == 2:
+        u = sp.Matrix(
+            [
+                sin(2 * x[0] + x[1]) + x[1] * half,
+                cos(x[0] - 2 * x[1]) + x[0] ** 2 * third,
+            ]
+        )
+        r = sp.Matrix([x[0] + cos(x[0] + x[1])])
+        p = 2 + cos(x[0] + 2 * x[1])
+    else:
+        u = sp.Matrix(
+            [
+                sin(2 * x[0] + x[1] + x[2]) + x[1] * half,
+                cos(x[0] - 2 * x[1] + x[2]) + x[0] * x[2] * third,
+                sin(x[0] + x[1] - 2 * x[2]) + x[0] ** 2 * third,
+            ]
+        )
+        r = sp.Matrix(
+            [x[0] + cos(x[1] + x[2]), x[1] + sin(x[2] + x[0]), x[2] + cos(x[0] + x[1])]
+        )
+        p = 2 + cos(x[0] + 2 * x[1] + x[2])
     return x, u, r, p
 
 
@@ -112,8 +152,41 @@ def check_het(nd, x, g):
             assert all(sp.simplify(e.subs(x[i], value)) == 0 for e in g)
 
 
+def stress(nd, x, u, r, p):
+    """sigma = 2 grad u + S* r + p I, with (grad u)_{il} = d_l u_i."""
+    return 2 * u.jacobian(x) + rotation_matrix(nd, r) + p * sp.eye(nd)
+
+
+def check_forces(nd, x, u, r, p, f_u, f_r, div_u):
+    """Checks the sources against the equations in vector-calculus form, with the rotation
+    terms written with the curl instead of the matrices S* r and S* u."""
+    laplace = [sum(sp.diff(u[i], xl, 2) for xl in x) for i in range(nd)]
+    if nd == 2:
+        curl_r = [sp.diff(r[0], x[1]), -sp.diff(r[0], x[0])]  # (d_1 r, -d_0 r)
+        curl_u = sp.diff(u[0], x[1]) - sp.diff(u[1], x[0])
+        expected_f_r = [curl_u - r[0]]
+        rotation_force = [-c for c in curl_r]  # sum_l d_l (S* r)_{il} = (-d_1 r, d_0 r)
+    else:
+
+        def curl(v):
+            return [
+                sp.diff(v[(i + 2) % 3], x[(i + 1) % 3])
+                - sp.diff(v[(i + 1) % 3], x[(i + 2) % 3])
+                for i in range(3)
+            ]
+
+        rotation_force = [-c for c in curl(r)]
+        expected_f_r = [-c - r[i] for i, c in enumerate(curl(u))]
+    expected_f_u = [
+        2 * laplace[i] + rotation_force[i] + sp.diff(p, x[i]) for i in range(nd)
+    ]
+    for got, want in zip(list(f_u) + list(f_r), expected_f_u + expected_f_r):
+        assert sp.simplify(got - want) == 0
+    assert sp.simplify(div_u - sum(sp.diff(u[i], x[i]) for i in range(nd))) == 0
+
+
 def forces(nd, x, u, r, p, divergence_free=True):
-    sigma = 2 * u.jacobian(x) + rotation_matrix(nd, r) + p * sp.eye(nd)
+    sigma = stress(nd, x, u, r, p)
     f_u = sp.Matrix(
         [sum(sp.diff(sigma[i, l], x[l]) for l in range(nd)) for i in range(nd)]
     )
@@ -148,11 +221,13 @@ def main(path):
         "// Generated by data/tpsa/generate_manufactured.py; do not edit. Manufactured solutions of",
         "// the elasticity problem (1.14), (1.15) of Nordbotten and Keilegavlen, CAMWA 197 (2025),",
         "// on the unit square (nd = 2) and cube (nd = 3). See the script for the definitions of",
-        "// MS1 (p = 0), MS2 (p != 0) and HET (piecewise-constant mu) and of the right-hand sides.",
+        "// MS1 (p = 0), MS2 (p != 0), MS3 (non-zero everywhere) and HET (piecewise-constant mu) and of",
+        "// the right-hand sides.",
         "// The `displacement` is u times mu (u for MS1 and MS2, where mu = 1); the forces and",
         "// `div_displacement` are the mu-free parts described in the script. In every function x",
         "// holds the nd coordinates and `out` receives the nd (displacement, force_displacement) or",
-        "// nr (rotation, force_rotation) components, or one (pressure, div_displacement).",
+        "// nr (rotation, force_rotation) components, one (pressure, div_displacement) or nd * nd",
+        "// (stress, component i of the traction through a face with normal n is sum_l out[nd i + l] n_l).",
         "#pragma once",
         "",
         "#include <cmath>",
@@ -162,11 +237,15 @@ def main(path):
         "// clang-format off",
     ]
     for nd in (2, 3):
-        for ms in ("ms1", "ms2", "het"):
+        for ms in ("ms1", "ms2", "ms3", "het"):
             x, u, r, p = solution(nd, ms)
             if ms == "het":
                 check_het(nd, x, u)
-            f_u, f_r, div_u = forces(nd, x, u, r, p, divergence_free=ms != "het")
+            f_u, f_r, div_u = forces(
+                nd, x, u, r, p, divergence_free=ms in ("ms1", "ms2")
+            )
+            if ms != "het":
+                check_forces(nd, x, u, r, p, f_u, f_r, div_u)
             tag = f"{ms}_{nd}d"
             subs = {x[i]: sp.Symbol(f"x[{i}]") for i in range(nd)}
 
@@ -180,6 +259,7 @@ def main(path):
                 emit(f"{tag}_force_displacement", nd, sub(f_u)),
                 emit(f"{tag}_force_rotation", nd, sub(f_r)),
                 emit(f"{tag}_div_displacement", nd, sub([div_u])),
+                emit(f"{tag}_stress", nd, sub(list(stress(nd, x, u, r, p)))),
                 "",
             ]
     out.append("// clang-format on")
