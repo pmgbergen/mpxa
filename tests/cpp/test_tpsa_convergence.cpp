@@ -12,6 +12,7 @@
 // of MS1 is zero); relative errors are printed.
 #include <gtest/gtest.h>
 
+#include <Eigen/Dense>
 #include <Eigen/Sparse>
 #include <algorithm>
 #include <array>
@@ -117,16 +118,70 @@ void expect_homogeneous_boundary_data(const Grid& grid, const Solution& sol)
     EXPECT_LE(on_boundary, 1e-14 * largest);
 }
 
-// Solves the cell system for the shear modulus `mu` (one value per cell) and Lame parameter
-// `lambda`, and returns the errors with respect to the manufactured solution in the cells with
-// `region[c] == 0` and `region[c] == 1`.
+// Boundary conditions of the problem: a type and a datum per face and component, at nd * f + a
+// (the layout of tpsa()). The data are integrated over the faces, and zero on internal faces.
+struct BoundaryData
+{
+    std::vector<BoundaryCondition> type;
+    std::vector<double> value;
+};
+
+// Homogeneous Dirichlet conditions on the whole boundary.
+BoundaryData homogeneous_dirichlet(const Grid& grid)
+{
+    return {
+        std::vector<BoundaryCondition>(grid.dim() * grid.num_faces(), BoundaryCondition::Dirichlet),
+        std::vector<double>(grid.dim() * grid.num_faces(), 0.0)};
+}
+
+// The block-diagonal matrix with the inverses of the nr x nr blocks of `rr - |w| / mu I`
+// (the rotation equation of (3.9) per cell), where `rr` is the divergence of the
+// rotation_rotation matrix. The boundary faces of a cell couple its rotation only to itself, so
+// `rr` has no entries outside the blocks (checked).
+SparseMat rotation_block_inverse(const Grid& grid, const SparseMat& rr,
+                                 const std::vector<double>& mu)
+{
+    const int nr = num_rotation_components(grid.dim()), nc = grid.num_cells();
+    Triplets t;
+    int in_blocks = 0;
+    for (int c = 0; c < nc; ++c)
+    {
+        Eigen::MatrixXd block = Eigen::MatrixXd::Zero(nr, nr);
+        for (int i = 0; i < nr; ++i)
+            for (int j = 0; j < nr; ++j) block(i, j) = rr.coeff(nr * c + i, nr * c + j);
+        for (int i = 0; i < nr; ++i)
+            for (int j = 0; j < nr; ++j) in_blocks += block(i, j) != 0.0;
+        if (block.isZero(0.0))
+        {
+            // No rotation coupling through boundary faces: the inverse of -|w| / mu I, in the
+            // form mu / |w| of the cell-wise elimination of Remark 3.2.
+            for (int i = 0; i < nr; ++i)
+                t.emplace_back(nr * c + i, nr * c + i, -mu[c] / grid.cell_volume(c));
+            continue;
+        }
+        block -= Eigen::MatrixXd::Identity(nr, nr) * (grid.cell_volume(c) / mu[c]);
+        Eigen::FullPivLU<Eigen::MatrixXd> lu(block);
+        EXPECT_TRUE(lu.isInvertible()) << "cell " << c;
+        const Eigen::MatrixXd inverse = lu.inverse();
+        for (int i = 0; i < nr; ++i)
+            for (int j = 0; j < nr; ++j) t.emplace_back(nr * c + i, nr * c + j, inverse(i, j));
+    }
+    EXPECT_EQ(in_blocks, rr.nonZeros());
+    SparseMat out(nr * nc, nr * nc);
+    out.setFromTriplets(t.begin(), t.end());
+    return out;
+}
+
+// Solves the cell system for the shear modulus `mu` (one value per cell), Lame parameter
+// `lambda` and boundary conditions `bc`, and returns the errors with respect to the manufactured
+// solution in the cells with `region[c] == 0` and `region[c] == 1`.
 std::array<Errors, 2> solve_and_measure(const Grid& grid, const Solution& sol,
                                         const std::vector<double>& mu,
-                                        const std::vector<int>& region, double lambda)
+                                        const std::vector<int>& region, double lambda,
+                                        const BoundaryData& bc)
 {
     const int nd = grid.dim(), nr = num_rotation_components(nd), nc = grid.num_cells();
-    expect_homogeneous_boundary_data(grid, sol);
-    const auto d = tpsa(grid, mu);
+    const auto d = tpsa(grid, mu, bc.type, {});
 
     const SparseMat Du = divergence(grid, nd), Dr = divergence(grid, nr), Dp = divergence(grid, 1);
     const SparseMat uu = Du * to_eigen(*d.stress), ur = Du * to_eigen(*d.stress_rotation),
@@ -135,18 +190,21 @@ std::array<Errors, 2> solve_and_measure(const Grid& grid, const Solution& sol,
                     rr = Dr * to_eigen(*d.rotation_rotation),
                     pu = Dp * to_eigen(*d.solid_mass_displacement),
                     pp = Dp * to_eigen(*d.solid_mass_total_pressure);
+    const Eigen::Map<const Vec> g(bc.value.data(), bc.value.size());
+    const Vec stress_data = Du * (to_eigen(*d.bound_stress) * g),
+              rotation_data = Dr * (to_eigen(*d.bound_rotation_displacement) * g),
+              mass_data = Dp * (to_eigen(*d.bound_mass_displacement) * g);
 
-    // The rotation block of the face matrices is empty, so the second equation of (3.9) is
-    // diagonal in r and r is eliminated (Remark 3.2):
-    //   r = M (ru u - |w| f^r),  M = diag(mu / |w|),
+    // The rotation equation of (3.9) is block diagonal in r (Remark 3.2), with the blocks
+    // rr_c - |w_c| / mu_c I of Rinv (inverted per cell):
+    //   (rr - |w| mu^-1) r = |w| f^r - ru u - rotation_data,
+    // so r is eliminated,
+    //   r = Rinv (|w| f^r - ru u - rotation_data),
     // which leaves a system for [u; p] with the matrix
-    //   [uu + ur M ru   up]
-    //   [pu             pp - |w| lambda^-1].
-    EXPECT_EQ(rr.nonZeros(), 0);
-    SparseMat M(nr * nc, nr * nc);
-    for (int c = 0; c < nc; ++c)
-        for (int k = 0; k < nr; ++k) M.insert(nr * c + k, nr * c + k) = mu[c] / grid.cell_volume(c);
-    const SparseMat uu_reduced = uu + ur * M * ru;
+    //   [uu - ur Rinv ru   up]
+    //   [pu                pp - |w| lambda^-1].
+    const SparseMat Rinv = rotation_block_inverse(grid, rr, mu);
+    const SparseMat uu_reduced = uu - ur * Rinv * ru;
 
     const int ou = 0, op = nd * nc, n = (nd + 1) * nc;
     Triplets t;
@@ -186,7 +244,8 @@ std::array<Errors, 2> solve_and_measure(const Grid& grid, const Solution& sol,
         sol.rotation(x, buf.data());
         for (int k = 0; k < nr; ++k) exact_r(nr * c + k) = buf[k];
     }
-    rhs.head(nd * nc) += ur * (M * force_r);
+    rhs.head(nd * nc) -= ur * (Rinv * (force_r - rotation_data)) + stress_data;
+    rhs.tail(nc) -= mass_data;
 
     Eigen::SparseLU<SparseMat> lu;
     lu.compute(A);
@@ -194,7 +253,9 @@ std::array<Errors, 2> solve_and_measure(const Grid& grid, const Solution& sol,
     const Vec z = lu.solve(rhs);
     EXPECT_EQ(lu.info(), Eigen::Success);
     const Vec u_h = z.head(nd * nc), p_h = z.tail(nc);
-    const Vec r_h = M * (ru * u_h - force_r);
+    // The residual of the rotation equation without r, for the u found.
+    const Vec rotation_residual = ru * u_h - (force_r - rotation_data);
+    const Vec r_h = -(Rinv * rotation_residual);
 
     auto norm = [&](const Vec& v, int m, int reg)
     {
@@ -318,7 +379,9 @@ TEST_P(TpsaConvergence, ObservedRates)
         for (int cell = 0; cell < grid->num_cells(); ++cell)
             if (region[cell] == 1) mu[cell] = c.mu_in;
         num_regions = *std::max_element(region.begin(), region.end()) + 1;
-        errors.push_back(solve_and_measure(*grid, sol, mu, region, lambda));
+        expect_homogeneous_boundary_data(*grid, sol);
+        errors.push_back(
+            solve_and_measure(*grid, sol, mu, region, lambda, homogeneous_dirichlet(*grid)));
         for (int reg = 0; reg < num_regions; ++reg)
         {
             const auto& e = errors.back()[reg];
