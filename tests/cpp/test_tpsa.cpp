@@ -384,6 +384,9 @@ TEST(TpsaDetail, BuildPatternOnTwoByTwoGrid)
     }
     ASSERT_GE(internal, 0);
     ASSERT_GE(boundary, 0);
+    using tpsa_detail::BoundaryRule;
+    // Homogeneous Dirichlet conditions on the boundary faces.
+    const std::vector<tpsa_detail::FaceTypes> types(grid->num_faces(), {false, true});
     auto row = [](const tpsa_detail::CsrPattern& p, int r)
     {
         return std::vector<int>(p.col_idx.begin() + p.row_ptr[r],
@@ -391,26 +394,71 @@ TEST(TpsaDetail, BuildPatternOnTwoByTwoGrid)
     };
 
     // stress: one entry per cell and component; row 2 f + a holds columns 2 c + a.
-    const auto stress = tpsa_detail::build_pattern(*grid, {2, 2, 1, true, false});
+    const auto stress =
+        tpsa_detail::build_pattern(*grid, {2, 2, 1, true, true, BoundaryRule::Always}, types);
     EXPECT_EQ(row(stress, 2 * internal + 1), (std::vector<int>{1, 3}));
     EXPECT_EQ(row(stress, 2 * boundary), (std::vector<int>{0}));
     EXPECT_EQ(stress.col_idx.size(), size_t(2 * (4 * 2 + 8 * 1)));
 
     // rotation_displacement (nr = 1): nd entries per cell, internal faces only.
-    const auto rdisp = tpsa_detail::build_pattern(*grid, {1, 2, 2, false, true});
+    const auto rdisp =
+        tpsa_detail::build_pattern(*grid, {1, 2, 2, false, true, BoundaryRule::Never}, types);
     EXPECT_EQ(row(rdisp, internal), (std::vector<int>{0, 1, 2, 3}));
     EXPECT_TRUE(row(rdisp, boundary).empty());
     EXPECT_EQ(rdisp.col_idx.size(), size_t(4 * 4));
 
     // stress_total_pressure: one column per cell, all faces.
-    const auto sp = tpsa_detail::build_pattern(*grid, {2, 1, 1, false, false});
+    const auto sp =
+        tpsa_detail::build_pattern(*grid, {2, 1, 1, false, true, BoundaryRule::Always}, types);
     EXPECT_EQ(row(sp, 2 * internal), (std::vector<int>{0, 1}));
     EXPECT_EQ(row(sp, 2 * boundary + 1), (std::vector<int>{0}));
 
     // An empty matrix still has its shape.
-    const auto empty = tpsa_detail::build_pattern(*grid, {1, 1, 0, false, true});
+    const auto empty =
+        tpsa_detail::build_pattern(*grid, {1, 1, 0, false, false, BoundaryRule::Never}, types);
     EXPECT_TRUE(empty.col_idx.empty());
     EXPECT_EQ(empty.row_ptr.size(), size_t(grid->num_faces() + 1));
+}
+
+// A boundary face is stored according to the rule of the matrix and the types of the face;
+// the whole block of the face is stored, and internal faces follow `internal` alone.
+TEST(TpsaDetail, BuildPatternAppliesBoundaryRules)
+{
+    using tpsa_detail::BoundaryRule;
+    auto grid = cartesian(2, {2, 2});
+    std::vector<int> boundary_faces;
+    for (int f = 0; f < grid->num_faces(); ++f)
+        if (grid->cells_of_face(f).size() == 1) boundary_faces.push_back(f);
+    ASSERT_GE(boundary_faces.size(), 3u);
+    // Face 0: all Dirichlet; face 1: all Neumann; face 2: mixed or Robin; others Dirichlet.
+    // FaceTypes is {not all Dirichlet, not all Neumann}.
+    std::vector<tpsa_detail::FaceTypes> types(grid->num_faces(), {false, true});
+    types[boundary_faces[1]] = {true, false};
+    types[boundary_faces[2]] = {true, true};
+
+    auto count = [&](BoundaryRule rule, bool internal)
+    {
+        const auto p = tpsa_detail::build_pattern(*grid, {1, 1, 1, false, internal, rule}, types);
+        std::vector<size_t> per_face;
+        for (int f : boundary_faces) per_face.push_back(p.row_ptr[f + 1] - p.row_ptr[f]);
+        return std::make_pair(per_face, p.col_idx.size());
+    };
+    const size_t n_boundary = boundary_faces.size();
+    auto [never, never_total] = count(BoundaryRule::Never, false);
+    EXPECT_EQ(never_total, 0u);
+    auto [always, always_total] = count(BoundaryRule::Always, true);
+    EXPECT_EQ(always[1], 1u);
+    EXPECT_EQ(always_total, 4u * 2 + n_boundary);
+    auto [not_neu, not_neu_total] = count(BoundaryRule::UnlessAllNeumann, false);
+    EXPECT_EQ(not_neu[0], 1u);
+    EXPECT_EQ(not_neu[1], 0u);
+    EXPECT_EQ(not_neu[2], 1u);
+    EXPECT_EQ(not_neu_total, n_boundary - 1);
+    auto [not_dir, not_dir_total] = count(BoundaryRule::UnlessAllDirichlet, false);
+    EXPECT_EQ(not_dir[0], 0u);
+    EXPECT_EQ(not_dir[1], 1u);
+    EXPECT_EQ(not_dir[2], 1u);
+    EXPECT_EQ(not_dir_total, 2u);
 }
 
 TEST(TpsaDetail, PatternIsSortedAndIndependentOfMaterial)
