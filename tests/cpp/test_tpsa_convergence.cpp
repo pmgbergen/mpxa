@@ -66,17 +66,19 @@ using Field = void (*)(const double*, double*);
 // The manufactured solution of one problem and dimension.
 // `displacement` is u times mu, and the forces and `div_displacement` are the mu-free parts
 // of tpsa_manufactured.h: in a region of shear modulus mu, u = displacement / mu,
-// f^r = force_rotation / mu and f^p = div_displacement / mu - p / lambda.
+// f^r = force_rotation / mu and f^p = div_displacement / mu - p / lambda. `stress` is the stress
+// 2 mu grad u + S* r + p I (independent of mu), nd * nd components, row major.
 struct Solution
 {
-    Field displacement, rotation, pressure, force_displacement, force_rotation, div_displacement;
+    Field displacement, rotation, pressure, force_displacement, force_rotation, div_displacement,
+        stress;
 };
 
 #define TPSA_SOLUTION(tag)                                                            \
     Solution                                                                          \
     {                                                                                 \
         tag##_displacement, tag##_rotation, tag##_pressure, tag##_force_displacement, \
-            tag##_force_rotation, tag##_div_displacement                              \
+            tag##_force_rotation, tag##_div_displacement, tag##_stress                \
     }
 
 Solution solution(const std::string& name, int nd)
@@ -84,6 +86,7 @@ Solution solution(const std::string& name, int nd)
     using namespace tpsa_manufactured;
     if (name == "MS1") return nd == 2 ? TPSA_SOLUTION(ms1_2d) : TPSA_SOLUTION(ms1_3d);
     if (name == "MS2") return nd == 2 ? TPSA_SOLUTION(ms2_2d) : TPSA_SOLUTION(ms2_3d);
+    if (name == "MS3") return nd == 2 ? TPSA_SOLUTION(ms3_2d) : TPSA_SOLUTION(ms3_3d);
     return nd == 2 ? TPSA_SOLUTION(het_2d) : TPSA_SOLUTION(het_3d);
 }
 #undef TPSA_SOLUTION
@@ -143,14 +146,16 @@ SparseMat rotation_block_inverse(const Grid& grid, const SparseMat& rr,
 {
     const int nr = num_rotation_components(grid.dim()), nc = grid.num_cells();
     Triplets t;
-    int in_blocks = 0;
+    int outside_blocks = 0;
+    for (int k = 0; k < rr.outerSize(); ++k)
+        for (SparseMat::InnerIterator it(rr, k); it; ++it)
+            outside_blocks += it.row() / nr != it.col() / nr;
+    EXPECT_EQ(outside_blocks, 0);
     for (int c = 0; c < nc; ++c)
     {
         Eigen::MatrixXd block = Eigen::MatrixXd::Zero(nr, nr);
         for (int i = 0; i < nr; ++i)
             for (int j = 0; j < nr; ++j) block(i, j) = rr.coeff(nr * c + i, nr * c + j);
-        for (int i = 0; i < nr; ++i)
-            for (int j = 0; j < nr; ++j) in_blocks += block(i, j) != 0.0;
         if (block.isZero(0.0))
         {
             // No rotation coupling through boundary faces: the inverse of -|w| / mu I, in the
@@ -166,19 +171,104 @@ SparseMat rotation_block_inverse(const Grid& grid, const SparseMat& rr,
         for (int i = 0; i < nr; ++i)
             for (int j = 0; j < nr; ++j) t.emplace_back(nr * c + i, nr * c + j, inverse(i, j));
     }
-    EXPECT_EQ(in_blocks, rr.nonZeros());
     SparseMat out(nr * nc, nr * nc);
     out.setFromTriplets(t.begin(), t.end());
     return out;
 }
 
-// Solves the cell system for the shear modulus `mu` (one value per cell), Lame parameter
-// `lambda` and boundary conditions `bc`, and returns the errors with respect to the manufactured
-// solution in the cells with `region[c] == 0` and `region[c] == 1`.
-std::array<Errors, 2> solve_and_measure(const Grid& grid, const Solution& sol,
-                                        const std::vector<double>& mu,
-                                        const std::vector<int>& region, double lambda,
-                                        const BoundaryData& bc)
+// The condition of component `comp` on the side of the unit square or cube with normal axis
+// `axis` (`high`: at 1, else at 0), for the boundary configurations of the cases:
+//   SIDES       Dirichlet on the sides at 0, Neumann on the sides at 1, all components;
+//   MIXED       2d: SIDES, except y = 0 (Dirichlet in x, Neumann in y);
+//               3d: SIDES, except y = 0 (Dirichlet in x and z, Neumann in y) and z = 0 (Neumann
+//               in x and y, Dirichlet in z): rollers, one type for the two tangential
+//               components of every side.
+// A side whose two tangential components have different types (Neumann in x and Dirichlet in z
+// on y = 0, say) is not reproduced exactly by TPSA, as by PorePy's (see discr.h); the rates on
+// the Cartesian 3d grid stay at u 1.2, r 0.7 and p 0.7, so that configuration is not a case.
+BoundaryCondition condition(const std::string& config, int nd, int axis, bool high, int comp)
+{
+    const auto D = BoundaryCondition::Dirichlet, N = BoundaryCondition::Neumann;
+    if (high) return N;
+    if (config == "MIXED")
+    {
+        if (axis == 1) return comp == 1 ? N : D;
+        if (axis == 2) return comp == 2 ? D : N;
+    }
+    return D;
+}
+
+// Boundary conditions of `config` with data from the manufactured solution at the face centres
+// (midpoint rule): the displacement u = g / mu of the cell for Dirichlet, and the force
+// |ς| sigma n_out for Neumann, per component.
+BoundaryData boundary_from_solution(const Grid& grid, const Solution& sol,
+                                    const std::vector<double>& mu, const std::string& config)
+{
+    const int nd = grid.dim();
+    BoundaryData bc = homogeneous_dirichlet(grid);
+    std::vector<double> displacement(3), stress(9);
+    for (int f = 0; f < grid.num_faces(); ++f)
+    {
+        if (grid.cells_of_face(f).size() != 1) continue;
+        const int cell = grid.cells_of_face(f)[0];
+        const auto& normal = grid.face_normal(f);
+        const auto& centre = grid.face_center(f);
+        const int axis = static_cast<int>(std::max_element(normal.begin(), normal.begin() + nd,
+                                                           [](double a, double b)
+                                                           { return std::abs(a) < std::abs(b); }) -
+                                          normal.begin());
+        sol.displacement(centre.data(), displacement.data());
+        sol.stress(centre.data(), stress.data());
+        // The normal times the sign of the face in its cell is the outward normal times the
+        // area.
+        const double sign = grid.sign_of_face_cell(f, cell);
+        for (int a = 0; a < nd; ++a)
+        {
+            const auto type = condition(config, nd, axis, centre[axis] > 0.5, a);
+            bc.type[nd * f + a] = type;
+            if (type == BoundaryCondition::Dirichlet)
+            {
+                bc.value[nd * f + a] = displacement[a] / mu[cell];
+                continue;
+            }
+            double traction = 0.0;
+            for (int l = 0; l < nd; ++l) traction += stress[nd * a + l] * sign * normal[l];
+            bc.value[nd * f + a] = traction;
+        }
+    }
+    return bc;
+}
+
+// Cell values of the displacement, rotation and pressure.
+struct Fields
+{
+    Vec u, r, p;
+};
+
+// The manufactured solution at the cell centres: u = g / mu in a cell with shear modulus mu.
+Fields exact_fields(const Grid& grid, const Solution& sol, const std::vector<double>& mu)
+{
+    const int nd = grid.dim(), nr = num_rotation_components(nd), nc = grid.num_cells();
+    Fields f{Vec::Zero(nd * nc), Vec::Zero(nr * nc), Vec::Zero(nc)};
+    std::vector<double> buf(3);
+    for (int c = 0; c < nc; ++c)
+    {
+        const double* x = grid.cell_center(c).data();
+        sol.displacement(x, buf.data());
+        for (int k = 0; k < nd; ++k) f.u(nd * c + k) = buf[k] / mu[c];
+        sol.rotation(x, buf.data());
+        for (int k = 0; k < nr; ++k) f.r(nr * c + k) = buf[k];
+        sol.pressure(x, buf.data());
+        f.p(c) = buf[0];
+    }
+    return f;
+}
+
+// Solves the cell system (3.9) for the shear modulus `mu` (one value per cell), Lame parameter
+// `lambda` and boundary conditions `bc`. The rotation is eliminated cell by cell if
+// `eliminate_rotation`, and solved for together with u and p otherwise.
+Fields solve_cell_system(const Grid& grid, const Solution& sol, const std::vector<double>& mu,
+                         double lambda, const BoundaryData& bc, bool eliminate_rotation)
 {
     const int nd = grid.dim(), nr = num_rotation_components(nd), nc = grid.num_cells();
     const auto d = tpsa(grid, mu, bc.type, {});
@@ -195,18 +285,23 @@ std::array<Errors, 2> solve_and_measure(const Grid& grid, const Solution& sol,
               rotation_data = Dr * (to_eigen(*d.bound_rotation_displacement) * g),
               mass_data = Dp * (to_eigen(*d.bound_mass_displacement) * g);
 
-    // The rotation equation of (3.9) is block diagonal in r (Remark 3.2), with the blocks
-    // rr_c - |w_c| / mu_c I of Rinv (inverted per cell):
-    //   (rr - |w| mu^-1) r = |w| f^r - ru u - rotation_data,
-    // so r is eliminated,
-    //   r = Rinv (|w| f^r - ru u - rotation_data),
-    // which leaves a system for [u; p] with the matrix
-    //   [uu - ur Rinv ru   up]
-    //   [pu                pp - |w| lambda^-1].
-    const SparseMat Rinv = rotation_block_inverse(grid, rr, mu);
-    const SparseMat uu_reduced = uu - ur * Rinv * ru;
+    // Sources at the cell centres: f^p = div u - p / lambda, with div u = div g / mu.
+    Vec force_u = Vec::Zero(nd * nc), force_r = Vec::Zero(nr * nc), force_p = Vec::Zero(nc);
+    std::vector<double> buf(3);
+    for (int c = 0; c < nc; ++c)
+    {
+        const double* x = grid.cell_center(c).data();
+        const double vol = grid.cell_volume(c);
+        sol.force_displacement(x, buf.data());
+        for (int k = 0; k < nd; ++k) force_u(nd * c + k) = vol * buf[k];
+        sol.force_rotation(x, buf.data());
+        for (int k = 0; k < nr; ++k) force_r(nr * c + k) = vol * buf[k] / mu[c];
+        sol.pressure(x, buf.data());
+        const double p = buf[0];
+        sol.div_displacement(x, buf.data());
+        force_p(c) = vol * (buf[0] / mu[c] - p / lambda);
+    }
 
-    const int ou = 0, op = nd * nc, n = (nd + 1) * nc;
     Triplets t;
     auto add = [&](const SparseMat& m, int row0, int col0)
     {
@@ -214,49 +309,83 @@ std::array<Errors, 2> solve_and_measure(const Grid& grid, const Solution& sol,
             for (SparseMat::InnerIterator it(m, k); it; ++it)
                 t.emplace_back(row0 + it.row(), col0 + it.col(), it.value());
     };
-    add(uu_reduced, ou, ou);
+    Fields out;
+    Eigen::SparseLU<SparseMat> lu;
+    if (eliminate_rotation)
+    {
+        // The rotation equation of (3.9) is block diagonal in r (Remark 3.2), with the blocks
+        // rr_c - |w_c| / mu_c I of Rinv (inverted per cell):
+        //   (rr - |w| mu^-1) r = |w| f^r - ru u - rotation_data,
+        // so r is eliminated,
+        //   r = Rinv (|w| f^r - ru u - rotation_data),
+        // which leaves a system for [u; p] with the matrix
+        //   [uu - ur Rinv ru   up]
+        //   [pu                pp - |w| lambda^-1].
+        const SparseMat Rinv = rotation_block_inverse(grid, rr, mu);
+        const SparseMat uu_reduced = uu - ur * Rinv * ru;
+
+        const int ou = 0, op = nd * nc, n = (nd + 1) * nc;
+        add(uu_reduced, ou, ou);
+        add(up, ou, op);
+        add(pu, op, ou);
+        add(pp, op, op);
+        for (int c = 0; c < nc; ++c) t.emplace_back(op + c, op + c, -grid.cell_volume(c) / lambda);
+        SparseMat A(n, n);
+        A.setFromTriplets(t.begin(), t.end());
+
+        Vec rhs = Vec::Zero(n);
+        rhs.head(nd * nc) = force_u;
+        rhs.tail(nc) = force_p;
+        rhs.head(nd * nc) -= ur * (Rinv * (force_r - rotation_data)) + stress_data;
+        rhs.tail(nc) -= mass_data;
+
+        lu.compute(A);
+        EXPECT_EQ(lu.info(), Eigen::Success);
+        const Vec z = lu.solve(rhs);
+        EXPECT_EQ(lu.info(), Eigen::Success);
+        out.u = z.head(nd * nc);
+        out.p = z.tail(nc);
+        // The residual of the rotation equation without r, for the u found.
+        const Vec rotation_residual = ru * out.u - (force_r - rotation_data);
+        out.r = -(Rinv * rotation_residual);
+        return out;
+    }
+
+    // The full system for [u; r; p].
+    const int ou = 0, orr = nd * nc, op = (nd + nr) * nc, n = (nd + nr + 1) * nc;
+    add(uu, ou, ou);
+    add(ur, ou, orr);
     add(up, ou, op);
+    add(ru, orr, ou);
+    add(rr, orr, orr);
     add(pu, op, ou);
     add(pp, op, op);
-    for (int c = 0; c < nc; ++c) t.emplace_back(op + c, op + c, -grid.cell_volume(c) / lambda);
-    SparseMat A(n, n);
-    A.setFromTriplets(t.begin(), t.end());
-
-    Vec rhs = Vec::Zero(n), exact_u = Vec::Zero(nd * nc), exact_r = Vec::Zero(nr * nc),
-        exact_p = Vec::Zero(nc), force_r = Vec::Zero(nr * nc);
-    std::vector<double> buf(3);
     for (int c = 0; c < nc; ++c)
     {
-        const double* x = grid.cell_center(c).data();
-        const double vol = grid.cell_volume(c);
-        sol.force_displacement(x, buf.data());
-        for (int k = 0; k < nd; ++k) rhs(ou + nd * c + k) = vol * buf[k];
-        sol.force_rotation(x, buf.data());
-        for (int k = 0; k < nr; ++k) force_r(nr * c + k) = vol * buf[k] / mu[c];
-        // f^p = div u - p / lambda, with div u = div g / mu.
-        sol.pressure(x, buf.data());
-        exact_p(c) = buf[0];
-        const double p = buf[0];
-        sol.div_displacement(x, buf.data());
-        rhs(op + c) = vol * (buf[0] / mu[c] - p / lambda);
-        sol.displacement(x, buf.data());
-        for (int k = 0; k < nd; ++k) exact_u(nd * c + k) = buf[k] / mu[c];
-        sol.rotation(x, buf.data());
-        for (int k = 0; k < nr; ++k) exact_r(nr * c + k) = buf[k];
+        for (int k = 0; k < nr; ++k)
+            t.emplace_back(orr + nr * c + k, orr + nr * c + k, -grid.cell_volume(c) / mu[c]);
+        t.emplace_back(op + c, op + c, -grid.cell_volume(c) / lambda);
     }
-    rhs.head(nd * nc) -= ur * (Rinv * (force_r - rotation_data)) + stress_data;
-    rhs.tail(nc) -= mass_data;
-
-    Eigen::SparseLU<SparseMat> lu;
+    SparseMat A(n, n);
+    A.setFromTriplets(t.begin(), t.end());
+    Vec rhs(n);
+    rhs << force_u - stress_data, force_r - rotation_data, force_p - mass_data;
     lu.compute(A);
     EXPECT_EQ(lu.info(), Eigen::Success);
     const Vec z = lu.solve(rhs);
     EXPECT_EQ(lu.info(), Eigen::Success);
-    const Vec u_h = z.head(nd * nc), p_h = z.tail(nc);
-    // The residual of the rotation equation without r, for the u found.
-    const Vec rotation_residual = ru * u_h - (force_r - rotation_data);
-    const Vec r_h = -(Rinv * rotation_residual);
+    out.u = z.head(nd * nc);
+    out.r = z.segment(orr, nr * nc);
+    out.p = z.tail(nc);
+    return out;
+}
 
+// Errors of the cell values `h` with respect to the manufactured solution in the cells with
+// `region[c] == 0` and `region[c] == 1`.
+std::array<Errors, 2> measure(const Grid& grid, const Fields& exact, const Fields& h,
+                              const std::vector<int>& region)
+{
+    const int nd = grid.dim(), nr = num_rotation_components(nd), nc = grid.num_cells();
     auto norm = [&](const Vec& v, int m, int reg)
     {
         double s = 0.0;
@@ -272,20 +401,20 @@ std::array<Errors, 2> solve_and_measure(const Grid& grid, const Solution& sol,
     for (int c = 0; c < nc; ++c)
     {
         volume += grid.cell_volume(c);
-        mean_error += grid.cell_volume(c) * (p_h(c) - exact_p(c));
+        mean_error += grid.cell_volume(c) * (h.p(c) - exact.p(c));
     }
-    const Vec p_error_centred = (p_h - exact_p).array() - mean_error / volume;
+    const Vec p_error_centred = (h.p - exact.p).array() - mean_error / volume;
     std::array<Errors, 2> out;
     for (int reg = 0; reg < 2; ++reg)
     {
         Errors& e = out[reg];
-        e.u = norm(u_h - exact_u, nd, reg);
-        e.r = norm(r_h - exact_r, nr, reg);
-        e.p = norm(p_h - exact_p, 1, reg);
+        e.u = norm(h.u - exact.u, nd, reg);
+        e.r = norm(h.r - exact.r, nr, reg);
+        e.p = norm(h.p - exact.p, 1, reg);
         e.p_centred = norm(p_error_centred, 1, reg);
-        e.u_rel = relative(e.u, norm(exact_u, nd, reg));
-        e.r_rel = relative(e.r, norm(exact_r, nr, reg));
-        e.p_rel = relative(e.p, norm(exact_p, 1, reg));
+        e.u_rel = relative(e.u, norm(exact.u, nd, reg));
+        e.r_rel = relative(e.r, norm(exact.r, nr, reg));
+        e.p_rel = relative(e.p, norm(exact.p, 1, reg));
     }
     return out;
 }
@@ -308,8 +437,10 @@ struct Case
     int nd;
     bool graded;
     std::vector<int> cells_per_side;
-    double mu_in = 1.0;  // shear modulus in the inclusion (region 1), 1 outside
-    Bounds inclusion;    // bounds in region 1 (region 0 has the default bounds)
+    double mu_in = 1.0;                  // shear modulus in the inclusion (region 1), 1 outside
+    Bounds inclusion;                    // bounds in region 1 (region 0 has the default bounds)
+    std::string boundary = "DIRICHLET";  // see `condition`
+    bool inclusion_at_origin = false;    // the inclusion is {x_i < 1/2}, see `regions`
 };
 
 std::unique_ptr<Grid> make_grid(const Case& c, int n)
@@ -321,7 +452,9 @@ std::unique_ptr<Grid> make_grid(const Case& c, int n)
     return grid;
 }
 
-// Region 1 is the inclusion {x_i > 1/2 for all i}, region 0 the rest. The even number of
+// Region 1 is the inclusion {x_i > 1/2 for all i}, or {x_i < 1/2 for all i} if
+// `inclusion_at_origin` (the octant at the origin, which touches only the sides at 0, the
+// Dirichlet sides of SIDES), region 0 the rest. The even number of
 // cells per side puts the interface on faces, so every cell is in one region. Only HET has an
 // inclusion; for MS1 and MS2 all cells are in region 0.
 std::vector<int> regions(const Grid& grid, const Case& c)
@@ -331,7 +464,8 @@ std::vector<int> regions(const Grid& grid, const Case& c)
     for (int cell = 0; cell < grid.num_cells(); ++cell)
     {
         const auto& x = grid.cell_center(cell);
-        region[cell] = std::all_of(x.begin(), x.begin() + c.nd, [](double v) { return v > 0.5; });
+        region[cell] = std::all_of(x.begin(), x.begin() + c.nd, [&](double v)
+                                   { return c.inclusion_at_origin ? v < 0.5 : v > 0.5; });
     }
     return region;
 }
@@ -368,8 +502,8 @@ TEST_P(TpsaConvergence, ObservedRates)
     const auto& [c, lambda] = GetParam();
     const auto sol = solution(c.solution, c.nd);
     std::vector<std::array<Errors, 2>> errors;
-    std::cout << "  " << c.solution << " " << c.nd << "d" << (c.graded ? " graded" : "")
-              << " mu_in = " << c.mu_in << " lambda = " << lambda << "\n";
+    std::cout << "  " << c.solution << " " << c.nd << "d" << (c.graded ? " graded" : "") << " "
+              << c.boundary << " mu_in = " << c.mu_in << " lambda = " << lambda << "\n";
     int num_regions = 1;
     for (int n : c.cells_per_side)
     {
@@ -379,9 +513,12 @@ TEST_P(TpsaConvergence, ObservedRates)
         for (int cell = 0; cell < grid->num_cells(); ++cell)
             if (region[cell] == 1) mu[cell] = c.mu_in;
         num_regions = *std::max_element(region.begin(), region.end()) + 1;
-        expect_homogeneous_boundary_data(*grid, sol);
-        errors.push_back(
-            solve_and_measure(*grid, sol, mu, region, lambda, homogeneous_dirichlet(*grid)));
+        if (c.boundary == "DIRICHLET") expect_homogeneous_boundary_data(*grid, sol);
+        const auto bc = c.boundary == "DIRICHLET"
+                            ? homogeneous_dirichlet(*grid)
+                            : boundary_from_solution(*grid, sol, mu, c.boundary);
+        errors.push_back(measure(*grid, exact_fields(*grid, sol, mu),
+                                 solve_cell_system(*grid, sol, mu, lambda, bc, true), region));
         for (int reg = 0; reg < num_regions; ++reg)
         {
             const auto& e = errors.back()[reg];
@@ -406,6 +543,32 @@ TEST_P(TpsaConvergence, ObservedRates)
     }
 }
 
+// The elimination of the rotation is exact: the full system for [u; r; p], solved by sparse LU,
+// gives the same u, r and p as the reduced system, with mixed conditions in 2d and one condition
+// per side in 3d, at the coarsest level.
+TEST(TpsaConvergenceCrossCheck, EliminationAgreesWithFullSystem)
+{
+    for (const auto& [name, nd, config] :
+         {std::tuple<std::string, int, std::string>{"MS3", 2, "MIXED"}, {"MS3", 3, "SIDES"}})
+    {
+        const int n = nd == 2 ? 8 : 4;
+        auto grid =
+            Grid::create_cartesian_grid(nd, std::vector<int>(nd, n), std::vector<double>(nd, 1.0));
+        grid->compute_geometry();
+        const auto sol = solution(name, nd);
+        const std::vector<double> mu(grid->num_cells(), 1.0);
+        const auto bc = boundary_from_solution(*grid, sol, mu, config);
+        const auto reduced = solve_cell_system(*grid, sol, mu, 1.0, bc, true);
+        const auto full = solve_cell_system(*grid, sol, mu, 1.0, bc, false);
+        for (const auto& [reduced_v, full_v, what] :
+             {std::tuple<Vec, Vec, std::string>{reduced.u, full.u, "u"},
+              {reduced.r, full.r, "r"},
+              {reduced.p, full.p, "p"}})
+            EXPECT_LE((reduced_v - full_v).norm(), 1e-10 * full_v.norm())
+                << nd << "d " << config << " " << what;
+    }
+}
+
 std::string case_name(const ::testing::TestParamInfo<TpsaConvergence::ParamType>& info)
 {
     const auto& [c, lambda] = info.param;
@@ -416,7 +579,14 @@ std::string case_name(const ::testing::TestParamInfo<TpsaConvergence::ParamType>
     };
     std::string name =
         c.solution + (c.graded ? "Graded" : "Cartesian") + std::to_string(c.nd) + "d";
+    if (c.boundary != "DIRICHLET")
+    {
+        std::string tag = c.boundary;
+        std::transform(tag.begin() + 1, tag.end(), tag.begin() + 1, ::tolower);
+        name += tag;
+    }
     if (c.solution == "HET") name += "MuIn1e" + exponent(c.mu_in);
+    if (c.inclusion_at_origin) name += "AtOrigin";
     return name + "Lambda1e" + exponent(lambda);
 }
 
@@ -469,6 +639,30 @@ INSTANTIATE_TEST_SUITE_P(Graded2d, TpsaConvergence,
                                             ::testing::ValuesIn(graded_lambdas)),
                          case_name);
 
+// Non-homogeneous Dirichlet and Neumann data, see `condition`. MS1 has zero Dirichlet data and
+// non-zero Neumann data; MS3 is non-zero on every side.
+INSTANTIATE_TEST_SUITE_P(
+    MixedCartesian2d, TpsaConvergence,
+    ::testing::Combine(::testing::Values(Case{"MS1", 2, false, cells_2d, 1.0, {}, "MIXED"},
+                                         Case{"MS3", 2, false, cells_2d, 1.0, {}, "MIXED"}),
+                       ::testing::Values(1.0, 1e4, 1e10)),
+    case_name);
+INSTANTIATE_TEST_SUITE_P(MixedGraded2d, TpsaConvergence,
+                         ::testing::Combine(::testing::Values(Case{
+                                                "MS3", 2, true, cells_2d, 1.0, {}, "MIXED"}),
+                                            ::testing::ValuesIn(graded_lambdas)),
+                         case_name);
+INSTANTIATE_TEST_SUITE_P(Sides3d, TpsaConvergence,
+                         ::testing::Combine(::testing::Values(Case{
+                                                "MS3", 3, false, cells_3d, 1.0, {}, "SIDES"}),
+                                            ::testing::Values(1.0, 1e4, 1e10)),
+                         case_name);
+INSTANTIATE_TEST_SUITE_P(Mixed3d, TpsaConvergence,
+                         ::testing::Combine(::testing::Values(Case{
+                                                "MS3", 3, false, cells_3d, 1.0, {}, "MIXED"}),
+                                            ::testing::Values(1.0, 1e10)),
+                         case_name);
+
 // The heterogeneous cases miss their bounds at the levels of unoptimised builds (2d: rates of
 // r 1.08-1.23 and of u 1.72-1.79 between 16 and 32 cells per side; 3d: an inclusion of 1-4
 // cells per side), and meet them at the optimised levels, so they run in optimised builds only.
@@ -478,6 +672,22 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Combine(::testing::Values(Case{"HET", 2, false, cells_2d_het, 1e6},
                                          Case{"HET", 2, false, cells_2d_het, 1e-6}),
                        ::testing::Values(1.0, 1e4, 1e10)),
+    case_name);
+// With mixed conditions only the soft inclusion is a case: for mu_in = 1e6, which touches the
+// Neumann sides, the rate of r in the inclusion stays between 0.8 and 0.9 up to 256 cells per
+// side (records/experiments/004-tpsa-bc-convergence.md).
+INSTANTIATE_TEST_SUITE_P(MixedHeterogeneous2d, TpsaConvergence,
+                         ::testing::Combine(::testing::Values(Case{
+                                                "HET", 2, false, cells_2d_het, 1e-6, {}, "MIXED"}),
+                                            ::testing::Values(1.0, 1e10)),
+                         case_name);
+// The stiff inclusion (mu_in = 1e6) at the origin touches only Dirichlet sides, and meets the
+// bounds of the constant shear modulus.
+INSTANTIATE_TEST_SUITE_P(
+    StiffInclusionAtDirichletSides2d, TpsaConvergence,
+    ::testing::Combine(::testing::Values(Case{
+                           "HET", 2, false, cells_2d_het, 1e6, {}, "SIDES", true}),
+                       ::testing::Values(1.0, 1e10)),
     case_name);
 INSTANTIATE_TEST_SUITE_P(
     Heterogeneous3d, TpsaConvergence,
