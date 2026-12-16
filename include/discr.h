@@ -32,12 +32,11 @@ ScalarDiscretization tpfa(const Grid& grid, const SecondOrderTensor& tensor,
 ScalarDiscretization mpfa(const Grid& grid, const SecondOrderTensor& tensor,
                           const std::unordered_map<int, BoundaryCondition>& bc_map);
 
-// Face matrices of the two-point stress approximation (TPSA) for linear elasticity with
-// homogeneous Dirichlet conditions on all boundary faces. Let nd be the grid dimension and
-// nr the number of rotation components (1 in 2d, 3 in 3d). Vector unknowns are interleaved
-// per cell (entry k of cell c is at nd * c + k, rotation at nr * c + k), and vector face
-// quantities per face (nd * f + k), along the face normal of the grid (length equal to the
-// face area). All matrices are CSR.
+// Face matrices of the two-point stress approximation (TPSA) for linear elasticity. Let nd be
+// the grid dimension and nr the number of rotation components (1 in 2d, 3 in 3d). Vector
+// unknowns are interleaved per cell (entry k of cell c is at nd * c + k, rotation at
+// nr * c + k), and vector face quantities per face (nd * f + k), along the face normal of the
+// grid (length equal to the face area). All matrices are CSR.
 struct TpsaDiscretization
 {
     std::shared_ptr<CompressedDataStorage<double>> stress;                     // nd*F x nd*C
@@ -53,19 +52,37 @@ struct TpsaDiscretization
 // for linear elasticity in the variables of eq. (1.10): displacement u, rotation r and solid
 // pressure p. `shear_modulus` holds one positive value per cell; it may jump between cells.
 // The grid must have its geometry set (face areas, normals and centres, cell centres) and
-// every face must have one or two cells; boundary faces carry homogeneous Dirichlet
-// conditions for u (eq. (A2.26)), and there is no boundary matrix.
+// every face must have one or two cells.
+//
+// Boundary conditions for the displacement, one per boundary face and component a in the
+// global coordinate directions, at nd * f + a in `bc_type` (entries of internal faces are
+// ignored); different components of a face may have different types:
+//   Dirichlet  u_a = 0,
+//   Neumann    (sigma n)_a = 0 with n the outward normal.
+//
+// The boundary treatment reproduces PorePy's `Tpsa` (version 1.14), including its limits: the
+// rotation entries of a face with different types in its tangential components, and of a
+// face with mixed conditions that is not aligned with a coordinate axis, are not those of a
+// consistent per-component derivation, so a linear displacement is not reproduced exactly
+// there. Pure Neumann problems are discretized without complaint (the singular system
+// is the caller's concern). See records/notes/tpsa.md.
 //
 // The face stress, rotation flux and solid mass flux of eq. (3.7), (3.8), (1.15) are
 //   sigma = stress u + stress_rotation r + stress_total_pressure p,
 //   tau   = rotation_displacement u + rotation_rotation r,
 //   ups   = solid_mass_displacement u + solid_mass_total_pressure p,
-// and the cell system (3.9) is obtained by adding the divergence of these fluxes and the
-// cell terms -|w| mu^-1 r and -|w| lambda^-1 p, which depend on cell volumes and the Lame
-// parameter lambda and are left to the caller. Every matrix couples a face only to the
-// cells of that face. Throws std::invalid_argument for a wrong size or a non-positive or
-// non-finite shear modulus and std::runtime_error for a face at zero distance from a cell
-// centre.
+// and the cell system (3.9) is obtained by adding the divergence of these fluxes and the cell terms
+// -|w| mu^-1 r and -|w| lambda^-1 p, which depend on cell volumes and the Lame parameter lambda and
+// are left to the caller. Every matrix couples a face only to the cells of that face. The sparsity
+// pattern depends on the topology and on which types occur on a boundary face (all matrices store
+// whole blocks per face; a matrix has no block on a face where it is zero for the types of the
+// face), not on the values. Throws std::invalid_argument for a wrong size, a non-positive or
+// non-finite shear modulus or a Robin condition, and std::runtime_error for a face at zero distance
+// from a cell centre.
+TpsaDiscretization tpsa(const Grid& grid, std::span<const double> shear_modulus,
+                        std::span<const BoundaryCondition> bc_type);
+
+// Homogeneous Dirichlet conditions on all boundary faces and components.
 TpsaDiscretization tpsa(const Grid& grid, std::span<const double> shear_modulus);
 
 #endif  // FV_DISCR_H

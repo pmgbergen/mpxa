@@ -510,3 +510,120 @@ TEST(Tpsa, RejectsFaceWithMoreThanTwoCells)
     auto grid = test_grids::build_grid(2, nodes, face_nodes, {{0, 1, 2}, {0, 3, 4}, {0, 5, 6}});
     EXPECT_THROW(tpsa(*grid, std::vector<double>(3, 1.0)), std::invalid_argument);
 }
+
+// ---------------------------------------------------------------------------
+// Boundary conditions
+// ---------------------------------------------------------------------------
+namespace
+{
+using BC = BoundaryCondition;
+constexpr BC D = BC::Dirichlet, N = BC::Neumann;
+}  // namespace
+
+// Coefficients of one component (area 2, mu 3, delta 1/2, so w = 2 mu / delta = 12):
+//   Dirichlet: t = 2 * 2 * 3 / (1/2) = 24, Xi = 0, Xi~ = 1, m = 12;
+//   Neumann:   t = 0, Xi = 1, Xi~ = 0, m = 12.
+TEST(TpsaDetail, BoundaryCoefficientsHandValues)
+{
+    using tpsa_detail::boundary_coefficients;
+    const auto dir = boundary_coefficients(2, 3, 0.5, D);
+    EXPECT_EQ(dir.transmissibility, 24.0);
+    EXPECT_EQ(dir.xi, 0.0);
+    EXPECT_EQ(dir.xi_tilde, 1.0);
+    EXPECT_EQ(dir.weight, 12.0);
+
+    const auto neu = boundary_coefficients(2, 3, 0.5, N);
+    EXPECT_EQ(neu.transmissibility, 0.0);
+    EXPECT_EQ(neu.xi, 1.0);
+    EXPECT_EQ(neu.xi_tilde, 0.0);
+    EXPECT_EQ(neu.weight, 12.0);
+}
+
+TEST(TpsaDetail, ClosestComponentTakesFirstOnTies)
+{
+    using tpsa_detail::closest_component;
+    EXPECT_EQ(closest_component(2, std::vector<double>{0.3, -0.8}), 1);
+    EXPECT_EQ(closest_component(2, std::vector<double>{-0.9, 0.8}), 0);
+    EXPECT_EQ(closest_component(2, std::vector<double>{0.5, -0.5}), 0);
+    EXPECT_EQ(closest_component(3, std::vector<double>{0.1, 0.5, -0.5}), 1);
+    EXPECT_EQ(closest_component(3, std::vector<double>{0.1, 0.2, -0.5}), 2);
+}
+
+// Oblique face, 2d: N = (0.6, -0.8) * 2 (|k| = 2), s = +1, with types (D, N) and
+// coefficients t = (6, 0), Xi~ = (1, 0), Xi = (0, 1), A = 4: R_hat = (N_y, -N_x) =
+// (-1.6, -1.2), R_bar = (1.6, 1.2). Entries of boundary_rotation_entries (3.1):
+//   stress_rotation_a = -[a != N] R_hat_a Xi~_a = (1.6, 0);
+//   rotation_rotation = -s sum_a [a != D] R_bar_a R_hat_a / (A |k|) = -(1.2 * -1.2) / 8 = 0.18.
+TEST(TpsaDetail, BoundaryRotationEntriesOblique2d)
+{
+    using namespace tpsa_detail;
+    const std::vector<double> normal{1.2, -1.6};
+    const auto blocks = rotation_blocks(2, normal);
+    const std::vector<BC> types{D, N};
+    const std::vector<BoundaryCoefficients> coef{boundary_coefficients(2, 1.5, 0.5, D),
+                                                 boundary_coefficients(2, 1.5, 0.5, N)};
+    const auto e = boundary_rotation_entries(2, blocks, types, coef, 1.0, 2.0, 4.0);
+    EXPECT_NEAR(e.stress_rotation[0], 1.6, 1e-15);
+    EXPECT_EQ(e.stress_rotation[1], 0.0);
+    EXPECT_NEAR(e.rotation_rotation[0], 0.18, 1e-15);
+    const auto negative = boundary_rotation_entries(2, blocks, types, coef, -1.0, 2.0, 4.0);
+    EXPECT_NEAR(negative.rotation_rotation[0], -0.18, 1e-15);
+}
+
+// 3d: N = (0, 0.6, 0.8), types (D, N, D) with Xi~ = (1, 0, 1), Xi = (0, 1, 0), s = +1, |k| = 1,
+// A = 2. R = [[0, -0.8, 0.6], [0.8, 0, 0], [-0.6, 0, 0]],
+// R R = [[-1, 0, 0], [0, -0.64, 0.48], [0, 0.48, -0.36]].
+//   stress_rotation -[a != N] R_ab Xi~_b: row 0: (0, 0, -0.6); row 1 filtered; row 2: (0.6, 0, 0)
+//   (the column filter removes R_01 and R_21; a per-row weight Xi~_a would differ);
+//   rotation_rotation -s [a != D] (R R)_ab / (A |k|): only row 1: (0, 0.32, -0.24).
+TEST(TpsaDetail, BoundaryRotationEntriesOblique3d)
+{
+    using namespace tpsa_detail;
+    const std::vector<double> normal{0, 0.6, 0.8};
+    const auto blocks = rotation_blocks(3, normal);
+    const std::vector<BC> types{D, N, D};
+    std::vector<BoundaryCoefficients> coef;
+    for (BC type : types) coef.push_back(boundary_coefficients(1, 1.5, 0.5, type));
+    const auto e = boundary_rotation_entries(3, blocks, types, coef, 1.0, 1.0, 2.0);
+    const double stress_rotation[9] = {0, 0, -0.6, 0, 0, 0, 0.6, 0, 0};
+    const double rotation_rotation[9] = {0, 0, 0, 0, 0.32, -0.24, 0, 0, 0};
+    for (int k = 0; k < 9; ++k)
+    {
+        EXPECT_NEAR(e.stress_rotation[k], stress_rotation[k], 1e-15) << k;
+        EXPECT_NEAR(e.rotation_rotation[k], rotation_rotation[k], 1e-15) << k;
+    }
+}
+
+TEST(Tpsa, AllDirichletOverloadsAgreeBitwise)
+{
+    for (int nd : {2, 3})
+    {
+        auto grid = nd == 2 ? cartesian(2, {3, 2}) : cartesian(3, {2, 2, 2});
+        std::vector<double> mu(grid->num_cells());
+        for (size_t c = 0; c < mu.size(); ++c) mu[c] = 1.0 + 0.37 * c;
+        const std::vector<BC> bc(size_t(nd) * grid->num_faces(), D);
+        const auto a = tpsa(*grid, mu);
+        const auto b = tpsa(*grid, mu, bc);
+        auto ba = blocks(a), bb = blocks(b);
+        for (size_t k = 0; k < ba.size(); ++k)
+        {
+            EXPECT_EQ(ba[k].second->row_ptr(), bb[k].second->row_ptr()) << ba[k].first;
+            EXPECT_EQ(ba[k].second->col_idx(), bb[k].second->col_idx()) << ba[k].first;
+            EXPECT_EQ(ba[k].second->data(), bb[k].second->data()) << ba[k].first;
+        }
+    }
+}
+
+// Robin conditions are not available.
+TEST(Tpsa, RejectsRobinConditions)
+{
+    auto grid = cartesian(2, {2, 1});
+    const std::vector<double> mu{1.0, 1.0};
+    int boundary = -1;
+    for (int f = 0; f < grid->num_faces(); ++f)
+        if (grid->cells_of_face(f).size() == 1) boundary = f;
+    std::vector<BC> bc(2 * grid->num_faces(), D);
+    bc[2 * boundary] = bc[2 * boundary + 1] = BC::Robin;
+    EXPECT_THROW(tpsa(*grid, mu, bc), std::invalid_argument);
+    EXPECT_THROW(tpsa(*grid, mu, std::vector<BC>(bc.size() - 1, D)), std::invalid_argument);
+}

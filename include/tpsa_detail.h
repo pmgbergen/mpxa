@@ -55,6 +55,25 @@ struct FaceCoefficients
 FaceCoefficients face_coefficients(double area, std::span<const double> mu,
                                    std::span<const double> delta);
 
+// Coefficients of one component of a boundary face with the condition `type`, from the face
+// area |k|, the shear modulus mu and the cell-face distance delta of its cell, with
+// w = 2 mu / delta:
+//   type       m   Xi   Xi~   t
+//   Dirichlet  w   0    1     2 |k| mu / delta
+//   Neumann    w   1    0     0
+// The face value of the displacement component is u_k = Xi u_i + Xi~ (stress contribution
+// of r and p); t is the coefficient of the stress -t s_i u_i. The Dirichlet t has the form
+// of the internal face (eq. (A2.26)).
+struct BoundaryCoefficients
+{
+    double transmissibility;  // t
+    double xi;                // Xi, weight of the displacement of the cell
+    double xi_tilde;          // Xi~, weight of rotation and pressure of the cell
+    double weight;            // m, 2 mu / delta
+};
+BoundaryCoefficients boundary_coefficients(double area, double mu, double delta,
+                                           BoundaryCondition type);
+
 // Rotation operators of a face with normal N, as dense row-major arrays with at most
 // 3 x 3 entries (indices [a * columns + b]):
 //   3d: R v = N x v (eq. (3.6)): both blocks are R, 3 x 3;
@@ -66,6 +85,27 @@ struct RotationBlocks
     std::array<double, 9> rotation_displacement;  // nr x nd, couples displacement to rotation
 };
 RotationBlocks rotation_blocks(int nd, std::span<const double> normal);
+
+// Entries of the rotation blocks of a boundary face with sign s, in cell i, for the
+// conditions `types` and coefficients `coef` of its nd components. `stress_rotation`
+// (nd x nr) and `rotation_rotation` (nr x nr) are row-major [a * columns + b]:
+//   stress_rotation   -[T_a != Neumann] Rs_{a,b} Xi~_b          (3d; row filter)
+//                     -[T_a != Neumann] Rs_a Xi~_a              (2d)
+//   rotation_rotation -s [T_a != Dirichlet] (Rs Rd)_{a,b} / (A |k|)               (3d)
+//                     -s sum_a [T_a != Dirichlet] Rd_a Rs_a / (A |k|)             (2d)
+// with A = 2 mu / delta. These are the entries of PorePy's Tpsa, whose filters
+// act on rows (3d stress_rotation, rotation_rotation) and on the common component of Rs and
+// Rd (2d); they are computed in one place so that a different treatment of faces with
+// different conditions in the tangential components changes this function only.
+struct BoundaryRotationEntries
+{
+    std::array<double, 9> stress_rotation;
+    std::array<double, 9> rotation_rotation;
+};
+BoundaryRotationEntries boundary_rotation_entries(int nd, const RotationBlocks& blocks,
+                                                  std::span<const BoundaryCondition> types,
+                                                  std::span<const BoundaryCoefficients> coef,
+                                                  double sign, double area, double mean_modulus);
 
 // Compressed sparse row structure of one face matrix, built from the topology only.
 struct CsrPattern
@@ -81,6 +121,13 @@ struct FaceTypes
     bool not_all_dirichlet;  // some component is not Dirichlet
     bool not_all_neumann;    // some component is not Neumann
 };
+
+// FaceTypes of every face from the conditions per face and component (`bc_type[nd f + a]`).
+std::vector<FaceTypes> face_types(const Grid& grid, std::span<const BoundaryCondition> bc_type);
+
+// Index of the face component that decides the solid mass stabilisation of a boundary face:
+// the one with the largest |N_a| (the first on ties).
+int closest_component(int nd, std::span<const double> normal);
 
 // When a matrix stores entries for a boundary face, as a function of its conditions.
 enum class BoundaryRule

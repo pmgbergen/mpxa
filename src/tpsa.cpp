@@ -1,12 +1,12 @@
-// Two-point stress approximation (TPSA) for linear elasticity with homogeneous Dirichlet
-// conditions on all boundary faces. Notation and equation numbers: Nordbotten and
-// Keilegavlen, CAMWA 197 (2025) 259-294.
+// Two-point stress approximation (TPSA) for linear elasticity with Dirichlet and Neumann
+// conditions per boundary face and component. Notation and equation numbers: Nordbotten
+// and Keilegavlen, CAMWA 197 (2025) 259-294.
 //
 // For each face k with area |k|, normal N_k and neighbour cells i (and j), the scheme
 // gives the face stress, the face rotation and the face solid mass flux (eq. (3.7)-(3.8))
 // as linear combinations of the cell displacement u, rotation r and solid pressure p of
-// the neighbour cells. The coefficients are those of face_coefficients() and
-// rotation_blocks() in tpsa_detail.h; the entries of cell i, with s_i the sign of the
+// the neighbour cells. On internal faces the coefficients are those of face_coefficients()
+// and rotation_blocks() in tpsa_detail.h; the entries of cell i, with s_i the sign of the
 // face in cell i, are
 //   stress                    -t s_i I
 //   stress_rotation           -R Xi~_i
@@ -15,7 +15,12 @@
 //   solid_mass_displacement    N^T Xi_i
 //   solid_mass_total_pressure -|k| delta^mu s_i
 // and the rotation-rotation block is empty: the rotation is zero on internal faces
-// (eq. (A2.19)) and delta^mu vanishes on Dirichlet faces (eq. (A2.26)).
+// (eq. (A2.19)).
+//
+// Boundary faces follow the implementation of PorePy's `Tpsa` (eq. (A2.25)-(A2.28) with the
+// per-component treatment of the conditions given there): a Dirichlet or Neumann condition
+// per component enters through the coefficients of boundary_coefficients(), and the entries
+// of the face are those of the table in discr.h.
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -79,6 +84,87 @@ RotationBlocks rotation_blocks(int nd, std::span<const double> normal)
         blocks.rotation_displacement[1] = normal[0];
     }
     return blocks;
+}
+
+BoundaryCoefficients boundary_coefficients(double area, double mu, double delta,
+                                           BoundaryCondition type)
+{
+    const double w = 2 * mu / delta;
+    switch (type)
+    {
+        case BoundaryCondition::Dirichlet:
+        {
+            const double t = 2 * area * mu / delta;
+            return {t, 0, 1, w};
+        }
+        case BoundaryCondition::Neumann:
+            return {0, 1, 0, w};
+        case BoundaryCondition::Robin:
+            break;
+    }
+    throw std::invalid_argument("tpsa: unsupported boundary condition");
+}
+
+BoundaryRotationEntries boundary_rotation_entries(int nd, const RotationBlocks& blocks,
+                                                  std::span<const BoundaryCondition> types,
+                                                  std::span<const BoundaryCoefficients> coef,
+                                                  double sign, double area, double mean_modulus)
+{
+    BoundaryRotationEntries out{};
+    const int nr = num_rotation_components(nd);
+    const double scale = -sign / (mean_modulus * area);
+    for (int a = 0; a < nd; ++a)
+    {
+        const bool not_neumann = types[a] != BoundaryCondition::Neumann;
+        const bool not_dirichlet = types[a] != BoundaryCondition::Dirichlet;
+        if (nd == 3)
+        {
+            for (int b = 0; b < nr; ++b)
+            {
+                out.stress_rotation[a * nr + b] =
+                    not_neumann ? -blocks.stress_rotation[a * nr + b] * coef[b].xi_tilde : 0.0;
+                double rr = 0;
+                for (int c = 0; c < nd; ++c)
+                    rr += blocks.stress_rotation[a * nd + c] *
+                          blocks.rotation_displacement[c * nd + b];
+                out.rotation_rotation[a * nr + b] = not_dirichlet ? scale * rr : 0.0;
+            }
+        }
+        else
+        {
+            out.stress_rotation[a] =
+                not_neumann ? -blocks.stress_rotation[a] * coef[a].xi_tilde : 0.0;
+            if (not_dirichlet)
+                out.rotation_rotation[0] +=
+                    scale * blocks.rotation_displacement[a] * blocks.stress_rotation[a];
+        }
+    }
+    return out;
+}
+
+int closest_component(int nd, std::span<const double> normal)
+{
+    int best = 0;
+    for (int a = 1; a < nd; ++a)
+        if (std::abs(normal[a]) > std::abs(normal[best])) best = a;
+    return best;
+}
+
+std::vector<FaceTypes> face_types(const Grid& grid, std::span<const BoundaryCondition> bc_type)
+{
+    const int nd = grid.dim();
+    std::vector<FaceTypes> types(grid.num_faces(), FaceTypes{false, false});
+    for (int f = 0; f < grid.num_faces(); ++f)
+    {
+        if (grid.cells_of_face(f).size() != 1) continue;
+        for (int a = 0; a < nd; ++a)
+        {
+            const auto type = bc_type[nd * f + a];
+            if (type != BoundaryCondition::Dirichlet) types[f].not_all_dirichlet = true;
+            if (type != BoundaryCondition::Neumann) types[f].not_all_neumann = true;
+        }
+    }
+    return types;
 }
 
 namespace
@@ -181,7 +267,102 @@ struct FaceMatrix
     }
 };
 
-void validate_input(const Grid& grid, std::span<const double> shear_modulus)
+// A matrix of faces whose rows are written in place; a boundary face may have no stored
+// block, which stored() reports.
+bool stored(const FaceMatrix& matrix, int face)
+{
+    const int rows = matrix.layout.rows_per_face;
+    return matrix.pattern.row_ptr[rows * (face + 1)] > matrix.pattern.row_ptr[rows * face];
+}
+
+// The ten matrices of the discretization under construction.
+struct Matrices
+{
+    FaceMatrix stress, stress_rotation, stress_total_pressure, rotation_displacement,
+        rotation_rotation, mass_displacement, mass_total_pressure;
+
+    // Layouts: {rows per face, columns per cell, entries per cell, diagonal, internal faces,
+    // boundary rule}.
+    Matrices(const Grid& grid, std::span<const FaceTypes> types)
+        : stress(grid, {nd(grid), nd(grid), 1, true, true, Rule::UnlessAllNeumann}, types),
+          stress_rotation(grid, {nd(grid), nr(grid), nr(grid), false, true, Rule::UnlessAllNeumann},
+                          types),
+          stress_total_pressure(grid, {nd(grid), 1, 1, false, true, Rule::UnlessAllNeumann}, types),
+          rotation_displacement(
+              grid, {nr(grid), nd(grid), nd(grid), false, true, Rule::UnlessAllDirichlet}, types),
+          rotation_rotation(
+              grid, {nr(grid), nr(grid), nr(grid), false, false, Rule::UnlessAllDirichlet}, types),
+          mass_displacement(grid, {1, nd(grid), nd(grid), false, true, Rule::UnlessAllDirichlet},
+                            types),
+          mass_total_pressure(grid, {1, 1, 1, false, true, Rule::Always}, types)
+    {
+    }
+
+   private:
+    using Rule = BoundaryRule;
+    static int nd(const Grid& grid)
+    {
+        return grid.dim();
+    }
+    static int nr(const Grid& grid)
+    {
+        return num_rotation_components(grid.dim());
+    }
+};
+
+// Writes the entries of boundary face f (one cell, rank 0), see the table in discr.h.
+void write_boundary_face(const Grid& grid, int f, double mu, const RotationBlocks& rot,
+                         std::span<const BoundaryCondition> bc_type, Matrices& m)
+{
+    const int nd = grid.dim();
+    const int nr = num_rotation_components(nd);
+    const int cell = grid.cells_of_face(f)[0];
+    const auto& normal = grid.face_normal(f);
+    const double area = grid.face_area(f);
+    const double delta = cell_face_distance(grid, f, cell);
+    const double sign = grid.sign_of_face_cell(f, cell);
+
+    const std::span<const BoundaryCondition> types = bc_type.subspan(size_t(nd) * f, nd);
+    std::array<BoundaryCoefficients, 3> coef;
+    for (int a = 0; a < nd; ++a) coef[a] = boundary_coefficients(area, mu, delta, types[a]);
+
+    const double mean_modulus = 2 * mu / delta;
+    // The stabilisation of the solid mass flux follows the condition of the component
+    // closest to the face normal; it is absent if that component is Dirichlet.
+    const bool stabilised = types[closest_component(nd, normal)] != BoundaryCondition::Dirichlet;
+    const double delta_mu = stabilised ? 1 / mean_modulus : 0.0;
+    m.mass_total_pressure.at(f, 0, 0, 0) = -area * delta_mu * sign;
+
+    // Each matrix writes the block of the face if the pattern stores it (BoundaryRule).
+    const auto rotation = boundary_rotation_entries(nd, rot, types, coef, sign, area, mean_modulus);
+    if (stored(m.stress, f))
+    {
+        for (int a = 0; a < nd; ++a)
+        {
+            const bool not_neumann = types[a] != BoundaryCondition::Neumann;
+            m.stress.at(f, a, 0, 0) = -coef[a].transmissibility * sign;
+            m.stress_total_pressure.at(f, a, 0, 0) =
+                not_neumann ? normal[a] * coef[a].xi_tilde : 0.0;
+            for (int b = 0; b < nr; ++b)
+                m.stress_rotation.at(f, a, 0, b) = rotation.stress_rotation[a * nr + b];
+        }
+    }
+    if (stored(m.rotation_rotation, f))
+        for (int a = 0; a < nr; ++a)
+            for (int b = 0; b < nr; ++b)
+                m.rotation_rotation.at(f, a, 0, b) = rotation.rotation_rotation[a * nr + b];
+    if (stored(m.mass_displacement, f))
+    {
+        for (int b = 0; b < nd; ++b) m.mass_displacement.at(f, 0, 0, b) = normal[b] * coef[b].xi;
+        for (int a = 0; a < nr; ++a)
+            for (int b = 0; b < nd; ++b)
+                m.rotation_displacement.at(f, a, 0, b) =
+                    -rot.rotation_displacement[a * nd + b] * coef[b].xi;
+    }
+}
+
+void validate_input(const Grid& grid, std::span<const double> shear_modulus,
+                    std::span<const BoundaryCondition> bc_type)
 {
     if (grid.dim() != 2 && grid.dim() != 3)
         throw std::invalid_argument("tpsa: grid dimension must be 2 or 3");
@@ -190,29 +371,38 @@ void validate_input(const Grid& grid, std::span<const double> shear_modulus)
     for (double mu : shear_modulus)
         if (!(mu > 0) || !std::isfinite(mu))
             throw std::invalid_argument("tpsa: shear modulus must be finite and positive");
+
+    const int nd = grid.dim();
+    const size_t num_entries = size_t(nd) * grid.num_faces();
+    if (bc_type.size() != num_entries)
+        throw std::invalid_argument("tpsa: one boundary condition per face and component");
+    for (int f = 0; f < grid.num_faces(); ++f)
+    {
+        if (grid.cells_of_face(f).size() != 1) continue;
+        for (int a = 0; a < nd; ++a)
+            if (bc_type[nd * f + a] == BoundaryCondition::Robin)
+                throw std::invalid_argument("tpsa: Robin conditions are not supported");
+    }
 }
 }  // namespace
 
 TpsaDiscretization tpsa(const Grid& grid, std::span<const double> shear_modulus)
 {
-    validate_input(grid, shear_modulus);
+    const std::vector<BoundaryCondition> bc_type(size_t(grid.dim() == 3 ? 3 : 2) * grid.num_faces(),
+                                                 BoundaryCondition::Dirichlet);
+    return tpsa(grid, shear_modulus, bc_type);
+}
+
+TpsaDiscretization tpsa(const Grid& grid, std::span<const double> shear_modulus,
+                        std::span<const BoundaryCondition> bc_type)
+{
+    validate_input(grid, shear_modulus, bc_type);
     const int nd = grid.dim();
     const int nr = num_rotation_components(nd);
 
-    // Homogeneous Dirichlet conditions on every boundary face.
-    const std::vector<FaceTypes> types(grid.num_faces(), FaceTypes{false, true});
+    const std::vector<FaceTypes> types = face_types(grid, bc_type);
 
-    // Layouts: {rows per face, columns per cell, entries per cell, diagonal, internal faces,
-    // boundary rule}.
-    using Rule = BoundaryRule;
-    FaceMatrix stress(grid, {nd, nd, 1, true, true, Rule::UnlessAllNeumann}, types);
-    FaceMatrix stress_rotation(grid, {nd, nr, nr, false, true, Rule::UnlessAllNeumann}, types);
-    FaceMatrix stress_total_pressure(grid, {nd, 1, 1, false, true, Rule::UnlessAllNeumann}, types);
-    FaceMatrix rotation_displacement(grid, {nr, nd, nd, false, true, Rule::UnlessAllDirichlet},
-                                     types);
-    FaceMatrix rotation_rotation(grid, {nr, nr, 0, false, false, Rule::Never}, types);
-    FaceMatrix mass_displacement(grid, {1, nd, nd, false, true, Rule::UnlessAllDirichlet}, types);
-    FaceMatrix mass_total_pressure(grid, {1, 1, 1, false, true, Rule::Always}, types);
+    Matrices m(grid, types);
 
     for (int f = 0; f < grid.num_faces(); ++f)
     {
@@ -220,6 +410,13 @@ TpsaDiscretization tpsa(const Grid& grid, std::span<const double> shear_modulus)
         const int n_cells = static_cast<int>(cells.size());
         const auto& normal = grid.face_normal(f);
         const double area = grid.face_area(f);
+        const RotationBlocks rot = rotation_blocks(nd, normal);
+
+        if (n_cells == 1)
+        {
+            write_boundary_face(grid, f, shear_modulus[cells[0]], rot, bc_type, m);
+            continue;
+        }
 
         std::array<double, 2> mu{}, delta{};
         for (int s = 0; s < n_cells; ++s)
@@ -229,40 +426,37 @@ TpsaDiscretization tpsa(const Grid& grid, std::span<const double> shear_modulus)
         }
         const FaceCoefficients coef =
             face_coefficients(area, {mu.data(), size_t(n_cells)}, {delta.data(), size_t(n_cells)});
-        const RotationBlocks rot = rotation_blocks(nd, normal);
 
         for (int s = 0; s < n_cells; ++s)
         {
             // Position of this cell among the sorted cells of the face.
-            const int rank = (n_cells == 2 && cells[s] > cells[1 - s]) ? 1 : 0;
+            const int rank = cells[s] > cells[1 - s] ? 1 : 0;
             const double sign = grid.sign_of_face_cell(f, cells[s]);
-            const bool internal = n_cells == 2;
 
             for (int a = 0; a < nd; ++a)
             {
-                stress.at(f, a, rank, 0) = -coef.transmissibility * sign;
-                stress_total_pressure.at(f, a, rank, 0) = normal[a] * coef.xi_tilde[s];
+                m.stress.at(f, a, rank, 0) = -coef.transmissibility * sign;
+                m.stress_total_pressure.at(f, a, rank, 0) = normal[a] * coef.xi_tilde[s];
                 for (int b = 0; b < nr; ++b)
-                    stress_rotation.at(f, a, rank, b) =
+                    m.stress_rotation.at(f, a, rank, b) =
                         -rot.stress_rotation[a * nr + b] * coef.xi_tilde[s];
-                if (internal) mass_displacement.at(f, 0, rank, a) = normal[a] * coef.xi[s];
+                m.mass_displacement.at(f, 0, rank, a) = normal[a] * coef.xi[s];
             }
-            if (internal)
-                for (int a = 0; a < nr; ++a)
-                    for (int b = 0; b < nd; ++b)
-                        rotation_displacement.at(f, a, rank, b) =
-                            -rot.rotation_displacement[a * nd + b] * coef.xi[s];
-            mass_total_pressure.at(f, 0, rank, 0) = -area * coef.delta_mu * sign;
+            for (int a = 0; a < nr; ++a)
+                for (int b = 0; b < nd; ++b)
+                    m.rotation_displacement.at(f, a, rank, b) =
+                        -rot.rotation_displacement[a * nd + b] * coef.xi[s];
+            m.mass_total_pressure.at(f, 0, rank, 0) = -area * coef.delta_mu * sign;
         }
     }
 
     TpsaDiscretization out;
-    out.stress = stress.to_storage(grid);
-    out.stress_rotation = stress_rotation.to_storage(grid);
-    out.stress_total_pressure = stress_total_pressure.to_storage(grid);
-    out.rotation_displacement = rotation_displacement.to_storage(grid);
-    out.rotation_rotation = rotation_rotation.to_storage(grid);
-    out.solid_mass_displacement = mass_displacement.to_storage(grid);
-    out.solid_mass_total_pressure = mass_total_pressure.to_storage(grid);
+    out.stress = m.stress.to_storage(grid);
+    out.stress_rotation = m.stress_rotation.to_storage(grid);
+    out.stress_total_pressure = m.stress_total_pressure.to_storage(grid);
+    out.rotation_displacement = m.rotation_displacement.to_storage(grid);
+    out.rotation_rotation = m.rotation_rotation.to_storage(grid);
+    out.solid_mass_displacement = m.mass_displacement.to_storage(grid);
+    out.solid_mass_total_pressure = m.mass_total_pressure.to_storage(grid);
     return out;
 }
