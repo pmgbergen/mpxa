@@ -230,23 +230,33 @@ CsrPattern build_pattern(const Grid& grid, const BlockLayout& layout,
     }
     if (nnz > INT_MAX) throw std::overflow_error("tpsa: number of entries exceeds the int range");
 
+    // Rows of a face without stored entries are empty; only their row pointers are set.
     CsrPattern pattern;
     pattern.row_ptr.assign(num_rows + 1, 0);
     pattern.col_idx.reserve(nnz);
+    int position = 0;
     for (int f = 0; f < grid.num_faces(); ++f)
     {
-        const auto cells_span = grid.cells_of_face(f);
-        std::array<int, 2> cells{cells_span[0], cells_span.size() == 2 ? cells_span[1] : -1};
-        if (cells[1] >= 0 && cells[1] < cells[0]) std::swap(cells[0], cells[1]);
-        for (int a = 0; a < layout.rows_per_face; ++a)
+        if (cells_per_row[f] > 0)
         {
-            for (int s = 0; s < cells_per_row[f]; ++s)
-                for (int b = 0; b < layout.entries_per_cell; ++b)
-                    pattern.col_idx.push_back(layout.cols_per_cell *
-                                                  (layout.face_columns ? f : cells[s]) +
-                                              (layout.diagonal ? a : b));
-            pattern.row_ptr[layout.rows_per_face * f + a + 1] =
-                static_cast<int>(pattern.col_idx.size());
+            const auto cells_span = grid.cells_of_face(f);
+            std::array<int, 2> cells{cells_span[0], cells_span.size() == 2 ? cells_span[1] : -1};
+            if (cells[1] >= 0 && cells[1] < cells[0]) std::swap(cells[0], cells[1]);
+            for (int a = 0; a < layout.rows_per_face; ++a)
+            {
+                for (int s = 0; s < cells_per_row[f]; ++s)
+                    for (int b = 0; b < layout.entries_per_cell; ++b)
+                        pattern.col_idx.push_back(layout.cols_per_cell *
+                                                      (layout.face_columns ? f : cells[s]) +
+                                                  (layout.diagonal ? a : b));
+                position = static_cast<int>(pattern.col_idx.size());
+                pattern.row_ptr[layout.rows_per_face * f + a + 1] = position;
+            }
+        }
+        else
+        {
+            for (int a = 0; a < layout.rows_per_face; ++a)
+                pattern.row_ptr[layout.rows_per_face * f + a + 1] = position;
         }
     }
     return pattern;
