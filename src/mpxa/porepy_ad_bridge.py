@@ -263,11 +263,32 @@ def _rotate_vector_source_from_1d_to_original(
     return vector_source, bound_pressure_vector_source
 
 
-class Tpfa(pp.FVElliptic):
-    def __init__(self, keyword: str) -> None:
-        super().__init__(keyword)
+class Tpfa(pp.Tpfa):
+    """The two-point flux approximation (TPFA) of mpxa, in place of ``pp.Tpfa``.
+
+    Use it wherever ``pp.Tpfa`` is used. It subclasses ``pp.Tpfa``, so that PorePy code
+    that tests for the type (``issubclass``, ``isinstance``) accepts it; only
+    ``discretize`` is replaced.
+
+    Reads from ``data[pp.PARAMETERS][keyword]``: ``second_order_tensor``, ``bc`` and
+    ``ambient_dimension``. Writes to ``data[pp.DISCRETIZATION_MATRICES][keyword]``, a
+    new dictionary with ``flux``, ``bound_flux``, ``bound_pressure_cell``,
+    ``bound_pressure_face``, ``vector_source`` and ``bound_pressure_vector_source``
+    (``scipy.sparse`` matrices). Any other matrix stored under the same keyword is
+    lost, so a keyword must not be shared with another discretization.
+
+    1d and 2d grids are rotated into the x axis and the xy plane before the C++ call
+    and the vector source is rotated back. Robin conditions are rejected by the C++
+    code.
+    """
 
     def discretize(self, sd: pp.Grid, data: dict) -> None:
+        """Discretize ``sd`` and store the matrices; see the class documentation.
+
+        Args:
+            sd: A grid with geometry computed.
+            data: Data dictionary with the parameters and the matrix dictionary.
+        """
         g_cpp, K_cpp, bc_cpp, rot_info = _extract_data_for_discretization(
             sd, data[pp.PARAMETERS][self.keyword]
         )
@@ -276,17 +297,40 @@ class Tpfa(pp.FVElliptic):
         _store_discretization_matrices(sd, data, self.keyword, tpfa_cpp, rot_info)
 
 
-class Mpfa(pp.FVElliptic):
-    def __init__(self, keyword: str) -> None:
-        super(Mpfa, self).__init__(keyword)
+class Mpfa(pp.Mpfa):
+    """The multi-point flux approximation (MPFA) of mpxa, in place of ``pp.Mpfa``.
+
+    Use it wherever ``pp.Mpfa`` is used. It subclasses ``pp.Mpfa``, so that PorePy code
+    that tests for the type (``issubclass``, ``isinstance``) accepts it; only
+    ``discretize`` is replaced. The parameters, the stored matrices and the handling of
+    1d and 2d grids are those of ``mpxa.Tpfa``. The MPFA parameter ``mpfa_eta`` is
+    ignored. ``update_discretization``, which in PorePy re-discretizes part of a grid,
+    is not available and raises ``NotImplementedError``; call ``discretize`` again.
+    """
 
     def discretize(self, sd: pp.Grid, data: dict) -> None:
+        """Discretize ``sd`` and store the matrices; see the class documentation.
+
+        Args:
+            sd: A grid with geometry computed.
+            data: Data dictionary with the parameters and the matrix dictionary.
+        """
         g_cpp, K_cpp, bc_cpp, rot_info = _extract_data_for_discretization(
             sd, data[pp.PARAMETERS][self.keyword]
         )
 
         mpfa_cpp = _mpxa.mpfa(g_cpp, K_cpp, bc_cpp)
         _store_discretization_matrices(sd, data, self.keyword, mpfa_cpp, rot_info)
+
+    def update_discretization(self, sd: pp.Grid, data: dict) -> None:
+        """Not available: PorePy's partial update would act on PorePy's own code.
+
+        Raises:
+            NotImplementedError: Always.
+        """
+        raise NotImplementedError(
+            "mpxa.Mpfa does not implement partial updates; call discretize()."
+        )
 
 
 class TpfaAd(DiscretizationAd):
