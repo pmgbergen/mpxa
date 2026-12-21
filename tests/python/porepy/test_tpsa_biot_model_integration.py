@@ -449,3 +449,67 @@ def test_warning_does_not_change_the_mappings():
     assert before.keys() == mappings.keys()
     for key, values in before.items():
         np.testing.assert_array_equal(mappings[key].values, values)
+
+
+def test_darcys_law_ad_in_fractured_poromechanics_matches_porepy():
+    """The differentiable flux of a fractured simplex model with circumcentres chooses
+    its discretization by ``isinstance`` on the wrapper (MPFA or TPFA) and reads the
+    base discretization of mpxa; the model must equal PorePy's with either method."""
+    from porepy.models.constitutive_laws import CubicLawPermeability, DarcysLawAd
+
+    params = _params(
+        grid_type="simplex",
+        fracture_indices=[1],
+        u_north=_u_north(2, 0.1),
+        meshing_arguments={"cell_size": 0.25, "circumcenter_threshold": 0.3},
+    )
+    params["material_constants"]["solid"] = pp.SolidConstants(
+        shear_modulus=2.0,
+        lame_lambda=3.0,
+        biot_coefficient=0.8,
+        permeability=0.5,
+        porosity=0.2,
+        residual_aperture=0.01,
+    )
+
+    class Geometry(DarcysLawAd, CubicLawPermeability, SquareDomainOrthogonalFractures):
+        pass
+
+    for flow in ("mpfa", "tpfa"):
+        expected_class, tested_class = _model_pair(Geometry, flow)
+        expected = _solve(expected_class, params)
+        tested = _solve(tested_class, params)
+        assert_models_equal(expected, tested, scale_variables=("u", "pressure"))
+
+
+def test_fracture_flux_matrices_are_replaced_in_every_iteration(monkeypatch):
+    """The Darcy flux on the fracture is re-discretized in every Newton iteration; each
+    call stores new matrices (older references stay valid) and the last ones equal
+    PorePy's."""
+    stored = []
+    discretize = mpxa.Mpfa.discretize
+
+    def recording(self, sd, data):
+        discretize(self, sd, data)
+        if sd.dim == 1:
+            stored.append(data[pp.DISCRETIZATION_MATRICES][self.keyword]["flux"])
+
+    monkeypatch.setattr(mpxa.Mpfa, "discretize", recording)
+    geometry, params = CASES["2d_opening"]
+    expected_class, tested_class = _model_pair(geometry, "mpfa")
+    expected = _solve(expected_class, params)
+    tested = _solve(tested_class, params)
+
+    assert len(stored) > 2
+    assert len({id(matrix) for matrix in stored}) == len(stored)
+    for sd in tested.mdg.subdomains(dim=1):
+        last = tested.mdg.subdomain_data(sd)[pp.DISCRETIZATION_MATRICES][
+            tested.darcy_keyword
+        ]["flux"]
+        reference = expected.mdg.subdomain_data(expected.mdg.subdomains(dim=1)[0])[
+            pp.DISCRETIZATION_MATRICES
+        ][expected.darcy_keyword]["flux"]
+        assert last is stored[-1]
+        np.testing.assert_allclose(
+            last.toarray(), reference.toarray(), rtol=1e-12, atol=1e-12
+        )
