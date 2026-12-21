@@ -44,14 +44,14 @@ class _Boundary(
         return values
 
 
-def _model_pair(geometry, flow: str, model_class=Poromechanics):
+def _model_pair(geometry, flow: str, model_class=Poromechanics, boundary=_Boundary):
     """The model with PorePy's discretizations and with mpxa's."""
     pp_flow, mpxa_flow = {
         "tpfa": (pp.ad.TpfaAd, mpxa.TpfaAd),
         "mpfa": (pp.ad.MpfaAd, mpxa.MpfaAd),
     }[flow]
 
-    class Expected(geometry, TpsaPoromechanicsMixin, _Boundary, model_class):
+    class Expected(geometry, TpsaPoromechanicsMixin, boundary, model_class):
         def darcy_flux_discretization(self, subdomains):
             return pp_flow(self.darcy_keyword, subdomains, self.nd)
 
@@ -59,7 +59,7 @@ def _model_pair(geometry, flow: str, model_class=Poromechanics):
         mpxa.MpxaFluxDiscretizationMixin,
         geometry,
         TpsaPoromechanicsMixin,
-        _Boundary,
+        boundary,
         model_class,
     ):
         def stress_discretization(self, subdomains):
@@ -513,3 +513,78 @@ def test_fracture_flux_matrices_are_replaced_in_every_iteration(monkeypatch):
         np.testing.assert_allclose(
             last.toarray(), reference.toarray(), rtol=1e-12, atol=1e-12
         )
+
+
+# Edge cases: Robin conditions for the displacement, a simplex grid with circumcentres,
+# and a 2d model whose two fractures intersect.
+
+
+class _RobinWest(_Boundary):
+    """Robin conditions on the west side for the displacement (weight 3 for both
+    components), Dirichlet on the north and south sides, traction free elsewhere."""
+
+    def bc_type_mechanics(self, sd: pp.Grid) -> pp.BoundaryConditionVectorial:
+        sides = self.domain_boundary_sides(sd)
+        bc = pp.BoundaryConditionVectorial(sd, sides.north | sides.south, "dir")
+        bc.is_neu[:, sides.west] = False
+        bc.is_rob[:, sides.west] = True
+        bc.robin_weight = np.tile(
+            3.0 * np.eye(sd.dim)[:, :, None], (1, 1, sd.num_faces)
+        )
+        bc.internal_to_dirichlet(sd)
+        return bc
+
+    def bc_values_displacement(self, bg: pp.BoundaryGrid) -> np.ndarray:
+        values = super().bc_values_displacement(bg).reshape((self.nd, -1), order="F")
+        values[:, self.domain_boundary_sides(bg).west] = [[0.02], [-0.01]][: self.nd]
+        return values.ravel("F")
+
+
+@pytest.mark.parametrize("flow", ["tpfa", "mpfa"])
+def test_robin_displacement_conditions_match_porepy(flow):
+    geometry, params = CASES["2d"]
+    expected_class, tested_class = _model_pair(geometry, flow, boundary=_RobinWest)
+    expected = _solve(expected_class, params)
+    tested = _solve(tested_class, params)
+    _check_loaded(tested, "2d")
+    sd = tested.mdg.subdomains()[0]
+    assert tested.mdg.subdomain_data(sd)[pp.PARAMETERS][tested.stress_keyword][
+        "bc"
+    ].is_rob.any()
+    assert_models_equal(expected, tested, scale_variables=("u", "pressure"))
+
+
+@pytest.mark.parametrize("flow", ["tpfa", "mpfa"])
+def test_two_intersecting_fractures_match_porepy(flow):
+    geometry, params = CASES["2d_opening"]
+    # With cell size 0.5 the intersection of the two fractures is a single cell and
+    # PorePy's own model does not converge, so the mesh is finer than in CASES.
+    params = dict(
+        params, fracture_indices=[0, 1], meshing_arguments={"cell_size": 0.25}
+    )
+    expected_class, tested_class = _model_pair(geometry, flow)
+    expected = _solve(expected_class, params)
+    tested = _solve(tested_class, params)
+    assert len(tested.mdg.subdomains(dim=0)) == 1
+    _check_loaded(tested, "2d_opening")
+    assert_models_equal(expected, tested, scale_variables=("u", "pressure"))
+
+
+def test_simplex_grid_with_circumcentres_matches_porepy():
+    """TPFA flow on a simplex grid whose cell centres are moved to the circumcentres,
+    as PorePy does for a ``TpfaAd`` flux."""
+    geometry, params = CASES["2d"]
+    params = dict(
+        params,
+        grid_type="simplex",
+        meshing_arguments={"cell_size": 0.25, "circumcenter_threshold": 0.3},
+    )
+    expected_class, tested_class = _model_pair(geometry, "tpfa")
+    expected = _solve(expected_class, params)
+    tested = _solve(tested_class, params)
+    for sd_expected, sd_tested in zip(
+        expected.mdg.subdomains(), tested.mdg.subdomains()
+    ):
+        np.testing.assert_array_equal(sd_expected.cell_centers, sd_tested.cell_centers)
+    _check_loaded(tested, "2d")
+    assert_models_equal(expected, tested, scale_variables=("u", "pressure"))
