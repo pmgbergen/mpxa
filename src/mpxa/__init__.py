@@ -19,3 +19,4 @@ from .porepy_bridge import (
 
 # Import ad modules
 from .porepy_ad_bridge import Tpfa, Mpfa, TpfaAd, MpfaAd, Tpsa, TpsaAd
+from .porepy_models import MpxaFluxDiscretizationMixin

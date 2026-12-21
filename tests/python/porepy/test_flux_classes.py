@@ -5,7 +5,6 @@ replaced, and PorePy's partial update, which would run PorePy code on mpxa's dat
 refused. ``mpxa.TpfaAd`` and ``mpxa.MpfaAd`` are ``pp.ad.TpfaAd`` and ``pp.ad.MpfaAd``,
 which models test for."""
 
-
 import numpy as np
 import porepy as pp
 import pytest
@@ -98,9 +97,7 @@ def _run_flow(model_class, wrapper, **extra):
     } | extra
     model = Model(params)
     pp.run_time_dependent_model(model)
-    return model, model.equation_system.evaluate(
-        model.pressure(model.mdg.subdomains())
-    )
+    return model, model.equation_system.evaluate(model.pressure(model.mdg.subdomains()))
 
 
 def test_differentiable_flux_uses_mpfa_with_mpxa_mpfa():
