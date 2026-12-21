@@ -553,6 +553,14 @@ class TPFA : public ::testing::Test
     }
 };
 
+// A tensor with a different number of cells than the grid is an error.
+TEST_F(TPFA, TensorWithWrongNumberOfCellsThrows)
+{
+    const int wrong = grid->num_cells() - 1;
+    SecondOrderTensor short_tensor(grid->dim(), wrong, std::vector<double>(wrong, 1.0));
+    EXPECT_THROW(tpfa(*grid, short_tensor, bc_map), std::invalid_argument);
+}
+
 // A boundary face without a boundary condition is an error.
 TEST_F(TPFA, MissingBoundaryConditionThrows)
 {

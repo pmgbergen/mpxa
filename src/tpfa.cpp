@@ -197,6 +197,12 @@ ScalarDiscretization tpfa(const Grid& grid, const SecondOrderTensor& tensor,
 {
     using namespace tpfa_detail;
 
+    // One tensor per cell; a different count would read outside the tensor's storage.
+    if (tensor.num_cells() != grid.num_cells())
+    {
+        throw std::invalid_argument("tpfa: the tensor must have one value per cell");
+    }
+
     const int num_boundary_faces = static_cast<int>(bc_map.size());
 
     FluxStencilData flux_stencil = init_tpfa_flux_stencil(grid.num_faces());

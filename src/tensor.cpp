@@ -100,3 +100,8 @@ int SecondOrderTensor::dim() const
 {
     return m_dim;
 }
+
+int SecondOrderTensor::num_cells() const
+{
+    return m_num_cells;
+}

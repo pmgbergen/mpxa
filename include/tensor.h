@@ -24,6 +24,7 @@ class SecondOrderTensor
     bool is_diagonal() const;
 
     int dim() const;
+    int num_cells() const;
 
     // Return the isotropic value for a given cell
     inline double isotropic_data(int cell) const noexcept

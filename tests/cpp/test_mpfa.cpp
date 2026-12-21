@@ -244,6 +244,14 @@ TEST_F(MPFA, VectorSourceMatrixDimensions2d)
     EXPECT_EQ(discr_2d.vector_source->num_cols(), grid_2d->num_cells() * 3);
 }
 
+// A tensor with a different number of cells than the grid is an error.
+TEST_F(MPFA, TensorWithWrongNumberOfCellsThrows)
+{
+    const int wrong = grid_2d->num_cells() - 1;
+    SecondOrderTensor k(2, wrong, std::vector<double>(wrong, 1.0));
+    EXPECT_THROW(mpfa(*grid_2d, k, bc_map_2d), std::invalid_argument);
+}
+
 // A boundary face without a boundary condition is an error.
 TEST_F(MPFA, MissingBoundaryConditionThrows)
 {
