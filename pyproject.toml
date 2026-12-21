@@ -27,6 +27,8 @@ dependencies = [
 
 [project.optional-dependencies]
 testing = [
+    # gmsh 5 writes meshes that the meshio release PorePy uses cannot read.
+    "gmsh<5",
     "pytest",
     "pytest-cov",
     "pytest-runner"
