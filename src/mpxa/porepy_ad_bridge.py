@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Callable
+import warnings
 
 import scipy.sparse as sps
 import numpy as np
@@ -410,6 +411,53 @@ class MpfaAd(pp.ad.MpfaAd):
         wrap_discretization(self, self._discretization, nd=nd, subdomains=subdomains)
 
 
+class TpsaCouplingIgnoredWarning(UserWarning):
+    """A coupling of the stress to a scalar variable that the TPSA model does not
+    represent is present in the parameters.
+
+    Raised by ``mpxa.Tpsa.discretize``, as PorePy's TPSA model ignores the coupling:
+    in a thermo-poromechanical model with a non-zero thermal expansion the thermal
+    stress is missing from the momentum balance. The result reproduces PorePy's. Filter
+    this class to silence the warning.
+    """
+
+
+def _unrepresented_couplings(parameters: dict, data: dict) -> list[str]:
+    """Keywords of non-zero ``scalar_vector_mappings`` that are not a fluid pressure.
+
+    ``pp.Tpsa`` ignores ``scalar_vector_mappings``; PorePy's TPSA models represent one
+    coupling, the fluid pressure, algebraically in the equations (tpsa.pdf eqs. (1.2c),
+    (1.3a)). Any other non-zero mapping is lost. The entry of the fluid pressure is
+    recognised by its keyword being a diffusive flux keyword, whose parameters hold a
+    ``second_order_tensor`` (the permeability); the thermal expansion is keyed by the
+    enthalpy keyword, whose parameters do not. The rule misses a thermal coupling stored
+    under a keyword that has a ``second_order_tensor`` and reports a fluid pressure
+    stored under a keyword without one.
+
+    The mappings are only read: in thermo-poromechanical models the dictionary is shared
+    with the parameters of the flow keyword.
+
+    Args:
+        parameters: The parameters of the TPSA keyword.
+        data: The data dictionary of the grid; its parameters are searched for the
+            keyword of each mapping.
+
+    Returns:
+        The keywords of the non-zero mappings that are not a fluid pressure.
+    """
+    mappings = parameters.get("scalar_vector_mappings", {})
+    all_parameters = data.get(pp.PARAMETERS, {})
+    ignored = []
+    for keyword, tensor in mappings.items():
+        values = getattr(tensor, "values", tensor)
+        if not np.any(np.asarray(values) != 0):
+            continue
+        if "second_order_tensor" in all_parameters.get(keyword, {}):
+            continue
+        ignored.append(str(keyword))
+    return ignored
+
+
 class Tpsa(pp.Tpsa):
     """The two-point stress approximation (TPSA) of mpxa, in place of ``pp.Tpsa``.
 
@@ -464,6 +512,10 @@ class Tpsa(pp.Tpsa):
         Pure Neumann problems are discretized without complaint; the singular system is
         the caller's concern.
 
+    Warns:
+        TpsaCouplingIgnoredWarning: If ``scalar_vector_mappings`` hold a non-zero
+            coupling other than the fluid pressure, see ``_unrepresented_couplings``.
+
     Memory: the grid geometry is copied into mpxa's grid object on every call; the
     shear modulus and Robin weights are read in place; the boundary condition codes are
     copied (4 bytes per face and component); the output arrays are moved from C++ to
@@ -480,6 +532,15 @@ class Tpsa(pp.Tpsa):
         if sd.dim not in (2, 3):
             raise NotImplementedError("Tpsa is only implemented for 2d and 3d grids.")
         parameters = data[pp.PARAMETERS][self.keyword]
+        ignored = _unrepresented_couplings(parameters, data)
+        if ignored:
+            warnings.warn(
+                "The scalar_vector_mappings hold a non-zero coupling for "
+                f"{ignored} that the TPSA model does not represent (for example the "
+                "thermal stress); it is ignored, as in PorePy.",
+                TpsaCouplingIgnoredWarning,
+                stacklevel=2,
+            )
         mu = np.ascontiguousarray(parameters["fourth_order_tensor"].mu, dtype=float)
         bc_type, robin_weight = mpxa.convert_bc_vectorial_to_mpxa(
             parameters["bc"], sd.dim
