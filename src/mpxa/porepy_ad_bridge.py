@@ -7,6 +7,7 @@ import scipy.sparse as sps
 import numpy as np
 import porepy as pp
 from porepy.numerics.ad.ad_utils import MergedOperator, wrap_discretization
+from porepy.numerics.fv import _fvutils
 
 import mpxa
 from mpxa import _mpxa
@@ -338,18 +339,46 @@ def _reject_unsupported_parameters(parameters: dict, keys: tuple[str, ...]) -> N
             raise NotImplementedError(f"mpxa does not support the parameter '{key}'.")
 
 
+def _reject_other_mpfa_eta(sd: pp.Grid, parameters: dict) -> None:
+    """Raise if ``parameters`` set ``mpfa_eta`` to other than PorePy's default.
+
+    mpxa places the continuity points at one third of the way from the face centre to
+    the node in simplex cells and at the face centre in other cells, which is PorePy's
+    default (``determine_eta``, chosen from the grid name) on the grids PorePy builds,
+    except grids that PorePy extrudes from a simplex grid (``extrude_grid``), which keep
+    the name of the simplex grid, and 1d grids, where the value has no effect. Other
+    values are not available. Absent and ``None`` select the default.
+
+    Args:
+        sd: The grid to discretize.
+        parameters: The parameter dictionary of the discretization keyword.
+
+    Raises:
+        NotImplementedError: If ``mpfa_eta`` is set and is not PorePy's default for
+            ``sd``.
+    """
+    eta = parameters.get("mpfa_eta")
+    if eta is not None and not np.isclose(eta, _fvutils.determine_eta(sd)):
+        raise NotImplementedError(
+            f"mpxa does not support the parameter 'mpfa_eta' = {eta}: the "
+            f"default of PorePy for this grid is {_fvutils.determine_eta(sd)}."
+        )
+
+
 class Mpfa(pp.Mpfa):
     """The multi-point flux approximation (MPFA) of mpxa, in place of ``pp.Mpfa``.
 
     Use it wherever ``pp.Mpfa`` is used. It subclasses ``pp.Mpfa``, so that PorePy code
     that tests for the type (``issubclass``, ``isinstance``) accepts it; only
     ``discretize`` is replaced. The parameters, the stored matrices and the handling of
-    1d and 2d grids are those of ``mpxa.Tpfa``. The MPFA parameter ``mpfa_eta`` is
-    ignored. Parameters that ask for a partial discretization (``specified_cells``,
-    ``specified_faces``, ``specified_nodes``, ``update_discretization``) raise
-    ``NotImplementedError``, as does ``reconstruct_on_internal_faces``. PorePy's
-    ``update_discretization`` method, which re-discretizes part of a grid, is not
-    available and raises ``NotImplementedError``; call ``discretize`` again.
+    1d and 2d grids are those of ``mpxa.Tpfa``. The MPFA parameter ``mpfa_eta`` must be
+    absent, ``None`` or PorePy's default for the grid (1/3 on simplex grids, 0 on
+    others); any other value raises ``NotImplementedError``. Parameters that ask for a
+    partial discretization (``specified_cells``, ``specified_faces``,
+    ``specified_nodes``, ``update_discretization``) raise ``NotImplementedError``, as
+    does ``reconstruct_on_internal_faces``. PorePy's ``update_discretization`` method,
+    which re-discretizes part of a grid, is not available and raises
+    ``NotImplementedError``; call ``discretize`` again.
     """
 
     def discretize(self, sd: pp.Grid, data: dict) -> None:
@@ -361,6 +390,7 @@ class Mpfa(pp.Mpfa):
         """
         parameters = data[pp.PARAMETERS][self.keyword]
         _reject_unsupported_parameters(parameters, _MPFA_PARAMETERS_NOT_SUPPORTED)
+        _reject_other_mpfa_eta(sd, parameters)
         g_cpp, K_cpp, bc_cpp, rot_info = _extract_data_for_discretization(
             sd, parameters
         )
