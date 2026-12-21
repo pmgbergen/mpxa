@@ -210,15 +210,15 @@ def _discretize(discr, g, tensor, bc, ambient_dimension=3) -> dict:
     """Discretize with `discr`, a PorePy or an mpxa object, and return the matrices.
 
     PorePy chooses the continuity point from the grid name, so a grid of prisms
-    extruded from a triangle grid would get the simplex value. The value is set
-    explicitly to the one mpxa uses, which depends on the cells.
+    extruded from a triangle grid would get the simplex value. For PorePy the value
+    is set explicitly to the one mpxa uses, which depends on the cells.
     """
     parameters = {
         "second_order_tensor": tensor,
         "bc": bc,
         "ambient_dimension": ambient_dimension,
     }
-    if isinstance(discr, pp.Mpfa):
+    if isinstance(discr, pp.Mpfa) and not isinstance(discr, mpxa.Mpfa):
         parameters["mpfa_eta"] = 1 / 3 if _is_simplex_grid(g) else 0.0
     data = {
         pp.PARAMETERS: {discr.keyword: parameters},

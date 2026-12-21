@@ -11,6 +11,7 @@ array size), only mpxa's exception is specified.
 import numpy as np
 import porepy as pp
 import pytest
+from porepy.numerics.fv._fvutils import determine_eta
 
 import mpxa
 
@@ -148,10 +149,83 @@ def test_vector_source_with_other_ambient_dimension_matches_porepy(name):
     assert abs(actual["vector_source"] - expected["vector_source"]).max() < 1e-12
 
 
-def test_mpfa_eta_is_ignored():
-    """Documented difference: PorePy honours ``mpfa_eta`` in MPFA, mpxa ignores it (its
-    MPFA-O uses the PorePy default); the matrices do not depend on it."""
-    sd = _grid(2)
-    plain = _discretize(mpxa.Mpfa, sd, _parameters(sd))
-    with_eta = _discretize(mpxa.Mpfa, sd, _parameters(sd, mpfa_eta=0.3))
-    assert (plain["flux"] != with_eta["flux"]).nnz == 0
+def _grids_of_porepy() -> dict:
+    """Grids as PorePy builds them: Cartesian, structured simplex, and gmsh simplex."""
+    grids = {
+        "cart_2d": pp.CartGrid([3, 2]),
+        "cart_3d": pp.CartGrid([2, 2, 2]),
+        "structured_simplex_2d": pp.StructuredTriangleGrid([3, 2]),
+        "structured_simplex_3d": pp.StructuredTetrahedralGrid([2, 2, 2]),
+    }
+    args = {"cell_size": 0.5}
+    mdg = pp.mdg_library.square_with_orthogonal_fractures("simplex", args, [0])[0]
+    grids["gmsh_simplex_2d"] = mdg.subdomains(dim=2)[0]
+    mdg = pp.mdg_library.cube_with_orthogonal_fractures("simplex", args, [0])[0]
+    grids["gmsh_simplex_3d"] = mdg.subdomains(dim=3)[0]
+    mdg = pp.mdg_library.square_with_orthogonal_fractures("cartesian", args, [0])[0]
+    grids["fractured_cart_2d"] = mdg.subdomains(dim=2)[0]
+    for sd in grids.values():
+        sd.compute_geometry()
+    return grids
+
+
+GRIDS_OF_POREPY = _grids_of_porepy()
+
+
+@pytest.mark.parametrize("name", GRIDS_OF_POREPY)
+def test_default_mpfa_eta_of_porepy_is_what_mpxa_uses(name):
+    """mpxa chooses the continuity point from the cell topology, PorePy from the grid
+    name: 1/3 if all cells are simplices, 0 otherwise."""
+    sd = GRIDS_OF_POREPY[name]
+    simplex = np.all(np.diff(sd.cell_faces.tocsc().indptr) == sd.dim + 1)
+    assert determine_eta(sd) == (1 / 3 if simplex else 0.0)
+
+
+@pytest.mark.parametrize("name", GRIDS_OF_POREPY)
+@pytest.mark.parametrize("given", ["default", "none", "value"])
+def test_default_mpfa_eta_gives_the_matrices_without_the_key(name, given):
+    sd = GRIDS_OF_POREPY[name]
+    expected = _discretize(pp.Mpfa, sd, _parameters(sd))
+    extra = {"default": {}, "none": {"mpfa_eta": None}}.get(
+        given, {"mpfa_eta": determine_eta(sd)}
+    )
+    actual = _discretize(mpxa.Mpfa, sd, _parameters(sd, **extra))
+    assert abs(actual["flux"] - expected["flux"]).max() < 1e-12
+
+
+@pytest.mark.parametrize("name", ["cart_2d", "structured_simplex_3d"])
+def test_other_mpfa_eta_raises(name):
+    sd = GRIDS_OF_POREPY[name]
+    other = 0.3 if determine_eta(sd) == 0 else 0.0
+    with pytest.raises(NotImplementedError, match="mpfa_eta"):
+        _discretize(mpxa.Mpfa, sd, _parameters(sd, mpfa_eta=other))
+
+
+def _extruded_prism_grid() -> pp.Grid:
+    """A grid of prisms that PorePy names after its triangle grid, so that PorePy's
+    default eta is 1/3 although mpxa sees no simplex cells and uses 0."""
+    sd = pp.StructuredTriangleGrid([2, 2])
+    sd.compute_geometry()
+    sd, *_ = pp.grid_extrusion.extrude_grid(sd, np.linspace(0, 1, 3))
+    sd.compute_geometry()
+    return sd
+
+
+def test_extruded_grid_is_where_the_name_and_cell_rules_differ():
+    """Known difference: on the extruded grid mpxa agrees with PorePy's eta of 0, not
+    with PorePy's default, which follows the name."""
+    sd = _extruded_prism_grid()
+    assert determine_eta(sd) == pytest.approx(1 / 3)
+    expected = _discretize(pp.Mpfa, sd, _parameters(sd, mpfa_eta=0.0))
+    actual = _discretize(mpxa.Mpfa, sd, _parameters(sd))
+    assert abs(actual["flux"] - expected["flux"]).max() < 1e-12
+
+
+def test_one_dimensional_grid_gives_the_flux_of_porepy():
+    """1d grids are named ``TensorGrid``, so PorePy's default eta is 0, while mpxa's
+    rule gives 1/3 for cells with two faces; eta does not enter the flux in 1d."""
+    sd = pp.CartGrid(4)
+    sd.compute_geometry()
+    expected = _discretize(pp.Mpfa, sd, _parameters(sd))
+    actual = _discretize(mpxa.Mpfa, sd, _parameters(sd))
+    assert abs(actual["flux"] - expected["flux"]).max() < 1e-12

@@ -95,7 +95,16 @@ For `pp.Thermoporomechanics`, also override `fourier_flux_discretization`.
   treat them as PorePy's own. Partial updates of `pp.Mpfa` (`update_discretization`,
   `specified_cells`, `specified_faces`, `specified_nodes`) and `reconstruct_on_internal_faces`
   raise `NotImplementedError`; Robin conditions for the flux raise `RuntimeError`; a tensor
-  with the wrong number of cells raises `ValueError`. `mpfa_eta` is ignored.
+  with the wrong number of cells raises `ValueError`. `mpfa_eta` must be absent, `None` or
+  PorePy's default for the grid (`determine_eta`: 1/3 on simplex grids, 0 on others),
+  otherwise `NotImplementedError` is raised. mpxa places the continuity points from the cell
+  topology (simplex cells: 1/3), PorePy from the grid name; they agree on the Cartesian,
+  structured simplex and gmsh simplex grids that PorePy builds. They differ on grids that
+  PorePy extrudes from a simplex grid (`extrude_grid`): the name stays that of the simplex
+  grid, so PorePy's default is 1/3, while the cells are prisms and mpxa uses 0. To
+  compare with `pp.Mpfa` there, set `mpfa_eta` to 0 for `pp.Mpfa` only; `mpxa.Mpfa` takes
+  no `mpfa_eta` other than the default of the name. On 1d grids the name gives 0 and the
+  topology 1/3, which does not change the flux.
 * **Thermal stress.** PorePy's TPSA model for thermo-poromechanics has no thermal stress:
   the temperature does not load the solid, so a heated body does not expand. mpxa reproduces
   this, and `mpxa.Tpsa.discretize` emits `mpxa.TpsaCouplingIgnoredWarning` when the
