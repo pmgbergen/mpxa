@@ -6,7 +6,6 @@ import scipy.sparse as sps
 import numpy as np
 import porepy as pp
 from porepy.numerics.ad.ad_utils import MergedOperator, wrap_discretization
-from porepy.numerics.ad.discretizations import DiscretizationAd
 
 import mpxa
 from mpxa import _mpxa
@@ -333,8 +332,29 @@ class Mpfa(pp.Mpfa):
         )
 
 
-class TpfaAd(DiscretizationAd):
+class TpfaAd(pp.ad.TpfaAd):
+    """``pp.ad.TpfaAd`` with mpxa's ``Tpfa`` as the discretization.
+
+    Subclasses ``pp.ad.TpfaAd`` so that it passes as a PorePy discretization.
+    The operators (``flux``, ``bound_flux``, ``bound_pressure_cell``,
+    ``bound_pressure_face``, ``vector_source`` and ``bound_pressure_vector_source``) are
+    the same as those of ``pp.ad.TpfaAd``.
+
+    How to use: in a model, override ``darcy_flux_discretization`` (and
+    ``fourier_flux_discretization``) to return
+    ``mpxa.TpfaAd(keyword, subdomains, self.nd)``.
+    """
+
     def __init__(self, keyword: str, subdomains: list[pp.Grid], nd: int) -> None:
+        """Create the wrapper and its operators.
+
+        Args:
+            keyword: Parameter and discretization keyword.
+            subdomains: Subdomains the operators act on.
+            nd: Dimension of the model (the ambient dimension).
+        """
+        # The parent's __init__ would build and wrap a pp.Tpfa, so it is not called;
+        # the attributes it sets are set here.
         self.subdomains = subdomains
         self._name = "Tpfa"
         self._discretization = Tpfa(keyword)
@@ -351,8 +371,29 @@ class TpfaAd(DiscretizationAd):
         wrap_discretization(self, self._discretization, nd=nd, subdomains=subdomains)
 
 
-class MpfaAd(DiscretizationAd):
+class MpfaAd(pp.ad.MpfaAd):
+    """``pp.ad.MpfaAd`` with mpxa's ``Mpfa`` as the discretization.
+
+    Subclasses ``pp.ad.MpfaAd`` so that it passes as a PorePy discretization.
+    The operators (``flux``, ``bound_flux``, ``bound_pressure_cell``,
+    ``bound_pressure_face``, ``vector_source`` and ``bound_pressure_vector_source``) are
+    the same as those of ``pp.ad.MpfaAd``.
+
+    How to use: in a model, override ``darcy_flux_discretization`` (and
+    ``fourier_flux_discretization``) to return
+    ``mpxa.MpfaAd(keyword, subdomains, self.nd)``.
+    """
+
     def __init__(self, keyword: str, subdomains: list[pp.Grid], nd: int) -> None:
+        """Create the wrapper and its operators.
+
+        Args:
+            keyword: Parameter and discretization keyword.
+            subdomains: Subdomains the operators act on.
+            nd: Dimension of the model (the ambient dimension).
+        """
+        # The parent's __init__ would build and wrap a pp.Mpfa, so it is not called;
+        # the attributes it sets are set here.
         self.subdomains = subdomains
         self._name = "Mpfa"
         self._discretization = Mpfa(keyword)
