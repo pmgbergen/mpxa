@@ -1046,6 +1046,12 @@ ScalarDiscretization mpfa(const Grid& grid, const SecondOrderTensor& tensor,
 {
     using namespace mpfa_detail;
 
+    // One tensor per cell; a different count would read outside the tensor's storage.
+    if (tensor.num_cells() != grid.num_cells())
+    {
+        throw std::invalid_argument("mpfa: the tensor must have one value per cell");
+    }
+
     // MPFA reduces to TPFA in 1D or 0D. We do it explicitly here, and further code
     // assumes a 2D or 3D grid.
     if (grid.dim() < 2) {
