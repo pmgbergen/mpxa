@@ -3,7 +3,8 @@ try:
     from . import _mpxa
 except ImportError as e:
     raise ImportError(
-        f"Could not import _mpxa C++ bindings. Make sure the package is properly installed: {e}"
+        "Could not import _mpxa C++ bindings. "
+        f"Make sure the package is properly installed: {e}"
     )
 
 # Import the porepy bridge functions
@@ -18,5 +19,13 @@ from .porepy_bridge import (
 )
 
 # Import ad modules
-from .porepy_ad_bridge import Tpfa, Mpfa, TpfaAd, MpfaAd, Tpsa, TpsaAd
+from .porepy_ad_bridge import (
+    Tpfa,
+    Mpfa,
+    TpfaAd,
+    MpfaAd,
+    Tpsa,
+    TpsaAd,
+    TpsaCouplingIgnoredWarning,
+)
 from .porepy_models import MpxaFluxDiscretizationMixin
