@@ -278,8 +278,9 @@ class Tpfa(pp.Tpfa):
     lost, so a keyword must not be shared with another discretization.
 
     1d and 2d grids are rotated into the x axis and the xy plane before the C++ call
-    and the vector source is rotated back. Robin conditions are rejected by the C++
-    code.
+    and the vector source is rotated back. Robin conditions and a tensor with a number
+    of values other than the number of cells are rejected by the C++ code; the
+    parameter ``reconstruct_on_internal_faces`` raises ``NotImplementedError``.
     """
 
     def discretize(self, sd: pp.Grid, data: dict) -> None:
@@ -289,12 +290,52 @@ class Tpfa(pp.Tpfa):
             sd: A grid with geometry computed.
             data: Data dictionary with the parameters and the matrix dictionary.
         """
+        parameters = data[pp.PARAMETERS][self.keyword]
+        _reject_unsupported_parameters(parameters, _TPFA_PARAMETERS_NOT_SUPPORTED)
         g_cpp, K_cpp, bc_cpp, rot_info = _extract_data_for_discretization(
-            sd, data[pp.PARAMETERS][self.keyword]
+            sd, parameters
         )
 
         tpfa_cpp = _mpxa.tpfa(g_cpp, K_cpp, bc_cpp)
         _store_discretization_matrices(sd, data, self.keyword, tpfa_cpp, rot_info)
+
+
+_FLAG_PARAMETERS = ("reconstruct_on_internal_faces", "update_discretization")
+_TPFA_PARAMETERS_NOT_SUPPORTED = ("reconstruct_on_internal_faces",)
+_MPFA_PARAMETERS_NOT_SUPPORTED = _TPFA_PARAMETERS_NOT_SUPPORTED + (
+    "specified_cells",
+    "specified_faces",
+    "specified_nodes",
+    "update_discretization",
+)
+
+
+def _reject_unsupported_parameters(parameters: dict, keys: tuple[str, ...]) -> None:
+    """Raise if ``parameters`` ask for something PorePy computes and mpxa does not.
+
+    ``pp.Tpfa`` and ``pp.Mpfa`` can reconstruct the pressure trace on internal faces
+    (``reconstruct_on_internal_faces``), and ``pp.Mpfa`` can discretize a part of the
+    grid (``specified_cells``, ``specified_faces``, ``specified_nodes``,
+    ``update_discretization``). mpxa always discretizes the whole grid and the boundary
+    faces only, so it would silently give other matrices than PorePy's. A key set to
+    ``None`` is the same as absent, and so is a flag (``reconstruct_on_internal_faces``,
+    ``update_discretization``) that is false, as in PorePy, for example ``0`` or
+    ``np.False_``.
+
+    Args:
+        parameters: The parameter dictionary of the discretization keyword.
+        keys: The parameters that mpxa does not support.
+
+    Raises:
+        NotImplementedError: If one of ``keys`` is set to something other than ``None``
+            or a false flag.
+    """
+    for key in keys:
+        value = parameters.get(key)
+        if value is None or (key in _FLAG_PARAMETERS and not value):
+            continue
+        if value is not False:
+            raise NotImplementedError(f"mpxa does not support the parameter '{key}'.")
 
 
 class Mpfa(pp.Mpfa):
@@ -304,8 +345,11 @@ class Mpfa(pp.Mpfa):
     that tests for the type (``issubclass``, ``isinstance``) accepts it; only
     ``discretize`` is replaced. The parameters, the stored matrices and the handling of
     1d and 2d grids are those of ``mpxa.Tpfa``. The MPFA parameter ``mpfa_eta`` is
-    ignored. ``update_discretization``, which in PorePy re-discretizes part of a grid,
-    is not available and raises ``NotImplementedError``; call ``discretize`` again.
+    ignored. Parameters that ask for a partial discretization (``specified_cells``,
+    ``specified_faces``, ``specified_nodes``, ``update_discretization``) raise
+    ``NotImplementedError``, as does ``reconstruct_on_internal_faces``. PorePy's
+    ``update_discretization`` method, which re-discretizes part of a grid, is not
+    available and raises ``NotImplementedError``; call ``discretize`` again.
     """
 
     def discretize(self, sd: pp.Grid, data: dict) -> None:
@@ -315,8 +359,10 @@ class Mpfa(pp.Mpfa):
             sd: A grid with geometry computed.
             data: Data dictionary with the parameters and the matrix dictionary.
         """
+        parameters = data[pp.PARAMETERS][self.keyword]
+        _reject_unsupported_parameters(parameters, _MPFA_PARAMETERS_NOT_SUPPORTED)
         g_cpp, K_cpp, bc_cpp, rot_info = _extract_data_for_discretization(
-            sd, data[pp.PARAMETERS][self.keyword]
+            sd, parameters
         )
 
         mpfa_cpp = _mpxa.mpfa(g_cpp, K_cpp, bc_cpp)
