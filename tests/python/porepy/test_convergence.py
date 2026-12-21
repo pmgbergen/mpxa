@@ -1,8 +1,12 @@
 """Convergence of TPFA and MPFA for -div(K grad p) = f with an analytic solution.
 
-The solution is p(x) = prod_k sin(pi x_k) on the unit square or cube, with Dirichlet
-data taken from p. The system is assembled from the mpxa matrices only: with the
-divergence D = cell_faces^T and the flux F p + B g, the pressure solves
+The solution is p(x) = prod_k sin(pi x_k + phi_k) on the unit square or cube, with
+fixed phases phi_k so that p and its flux are non-zero on every side. Two boundary
+conditions are tested: "dirichlet" (Dirichlet data p on all sides) and "mixed"
+(Dirichlet on the sides x_k = 0, Neumann on the sides x_k = 1, so that the condition
+type differs between the sides meeting at a corner; the Neumann data is the exact
+outward flux at the face centre). The system is assembled from the mpxa matrices
+only: with the divergence D = cell_faces^T and the flux F p + B g, the pressure solves
 D F p = V f - D B g, where V f is the cell integral of the source evaluated at the
 cell centre.
 
@@ -30,13 +34,19 @@ import mpxa
 
 KEY = "flow"
 
+# Phases of the exact solution, one per coordinate.
+PHASES = np.array([0.3, 0.7, 1.1])
+
+BOUNDARY_CONDITIONS = ["dirichlet", "mixed"]
+
 pytestmark = pytest.mark.slow
 
 
 def _exact(x: np.ndarray):
     """p and grad p at the points x (dim x n), and the Hessian (dim x dim x n)."""
     dim = x.shape[0]
-    s, c = np.sin(np.pi * x), np.cos(np.pi * x)
+    arg = np.pi * x + PHASES[:dim, None]
+    s, c = np.sin(arg), np.cos(arg)
 
     def others(*skip):
         out = np.ones(x.shape[1])
@@ -81,15 +91,27 @@ def _make_tensor(g: pp.Grid, full: bool) -> pp.SecondOrderTensor:
     return pp.SecondOrderTensor(K[0, 0] * e, K[1, 1] * e, K[2, 2] * e)
 
 
-def _solve_and_measure(g: pp.Grid, discr_type: str, full: bool):
-    """Discretize, solve, and return (h, pressure error, flux error)."""
-    K = _tensor_matrix(g.dim)
-    if not full:
-        K = np.diag(np.diag(K))
+def _boundary_condition(g: pp.Grid, kind: str) -> pp.BoundaryCondition:
+    """Dirichlet on all boundary faces, or Dirichlet where x_k = 0 for some k and
+    Neumann on the other boundary faces ("mixed")."""
     bc = pp.BoundaryCondition(g)
     boundary_faces = g.get_all_boundary_faces()
     bc.is_dir[boundary_faces] = True
     bc.is_neu[boundary_faces] = False
+    if kind == "mixed":
+        origin = np.any(g.face_centers[: g.dim, boundary_faces] < 1e-12, axis=0)
+        neumann = boundary_faces[~origin]
+        bc.is_dir[neumann] = False
+        bc.is_neu[neumann] = True
+    return bc
+
+
+def _solve_and_measure(g: pp.Grid, discr_type: str, full: bool, kind: str):
+    """Discretize, solve, and return (h, pressure error, flux error)."""
+    K = _tensor_matrix(g.dim)
+    if not full:
+        K = np.diag(np.diag(K))
+    bc = _boundary_condition(g, kind)
     discr = mpxa.Tpfa(KEY) if discr_type == "tpfa" else mpxa.Mpfa(KEY)
     data = {
         pp.PARAMETERS: {
@@ -109,9 +131,16 @@ def _solve_and_measure(g: pp.Grid, discr_type: str, full: bool):
     p_cell, _, hess = _exact(x_cell)
     source = -np.einsum("ij,ijc->c", K, hess)
 
+    p_face, grad_face, _ = _exact(x_face)
+    normal = g.face_normals[: g.dim]
+    exact_flux = -np.einsum("fi,ij,jf->f", normal.T, K, grad_face)
+
+    # Dirichlet data is p; Neumann data is the flux out of the domain. A boundary face
+    # has one cell, so the sum of its cell_faces row is the sign of its normal.
+    outward = np.asarray(g.cell_faces.sum(axis=1)).ravel()
     boundary = np.zeros(g.num_faces)
-    on_boundary = g.tags["domain_boundary_faces"]
-    boundary[on_boundary] = _exact(x_face)[0][on_boundary]
+    boundary[bc.is_dir] = p_face[bc.is_dir]
+    boundary[bc.is_neu] = (outward * exact_flux)[bc.is_neu]
 
     div = g.cell_faces.T.tocsr()
     system = (div @ m["flux"]).tocsc()
@@ -120,9 +149,6 @@ def _solve_and_measure(g: pp.Grid, discr_type: str, full: bool):
 
     err_p = np.sqrt(np.sum(g.cell_volumes * (p - p_cell) ** 2))
 
-    _, grad_face, _ = _exact(x_face)
-    normal = g.face_normals[: g.dim]
-    exact_flux = -np.einsum("fi,ij,jf->f", normal.T, K, grad_face)
     flux = m["flux"] @ p + m["bound_flux"] @ boundary
     h = g.cell_volumes.max() ** (1 / g.dim)
     # The flux density error is (flux - exact_flux) / face_areas.
@@ -156,12 +182,12 @@ def _triangles(n: int, dim: int):
     return pp.StructuredTriangleGrid([n, n], [1.0, 1.0])
 
 
-def _rates(factory, dim, sizes, discr_type, full):
+def _rates(factory, dim, sizes, discr_type, full, kind):
     errors = []
     for n in sizes:
         g = factory(n, dim)
         g.compute_geometry()
-        errors.append(_solve_and_measure(g, discr_type, full))
+        errors.append(_solve_and_measure(g, discr_type, full, kind))
     h, err_p, err_q = (np.array(v) for v in zip(*errors))
 
     def rate(e):
@@ -184,17 +210,24 @@ MPFA_CASES = [
 ]
 
 
+@pytest.mark.parametrize("kind", BOUNDARY_CONDITIONS)
 @pytest.mark.parametrize("factory, dim, min_rate_pressure, min_rate_flux", MPFA_CASES)
-def test_mpfa_convergence_rates(factory, dim, min_rate_pressure, min_rate_flux):
-    rate_p, rate_q = _rates(factory, dim, SIZES[dim], "mpfa", full=True)
-    print(f"MPFA {factory.__name__} {dim}d: pressure {rate_p:.2f}, flux {rate_q:.2f}")
+def test_mpfa_convergence_rates(factory, dim, min_rate_pressure, min_rate_flux, kind):
+    rate_p, rate_q = _rates(factory, dim, SIZES[dim], "mpfa", full=True, kind=kind)
+    print(
+        f"MPFA {factory.__name__} {dim}d {kind}: "
+        f"pressure {rate_p:.2f}, flux {rate_q:.2f}"
+    )
     assert rate_p >= min_rate_pressure
     assert rate_q >= min_rate_flux
 
 
+@pytest.mark.parametrize("kind", BOUNDARY_CONDITIONS)
 @pytest.mark.parametrize("dim", [2, 3])
-def test_tpfa_convergence_rates(dim):
-    rate_p, rate_q = _rates(_cartesian, dim, SIZES[dim], "tpfa", full=False)
-    print(f"TPFA cartesian {dim}d: pressure rate {rate_p:.2f}, flux {rate_q:.2f}")
+def test_tpfa_convergence_rates(dim, kind):
+    rate_p, rate_q = _rates(_cartesian, dim, SIZES[dim], "tpfa", full=False, kind=kind)
+    print(
+        f"TPFA cartesian {dim}d {kind}: pressure rate {rate_p:.2f}, flux {rate_q:.2f}"
+    )
     assert rate_p >= 1.8
     assert rate_q >= 0.9
